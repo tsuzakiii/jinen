@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diff-loop-llm"
+version = "0.1.0"
+description = "Looped Transformer with Asymmetric Differential Attention, Diff-AttnRes, Per-Loop MoE, Engram, and MuonH"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.24.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

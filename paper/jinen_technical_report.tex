@@ -1,0 +1,686 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[margin=0.92in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage[expansion=false]{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[colorlinks=true,linkcolor=darkblue,citecolor=darkblue,urlcolor=darkblue]{hyperref}
+
+\definecolor{darkblue}{HTML}{1B4F72}
+\definecolor{rulegray}{HTML}{CBD5E1}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.16}
+\setlist[itemize]{leftmargin=1.4em,itemsep=2pt,topsep=3pt}
+\setlist[enumerate]{leftmargin=1.6em,itemsep=2pt,topsep=3pt}
+
+\title{\vspace{-0.9cm}\textbf{\LARGE Jinen Technical Report}\\[6pt]
+\large Trading Shared Depth, Sparse Prefix Memory, and Two-Tier Latent KV Cache in Recurrent Language Models}
+
+\author{\textbf{tsuzaki}\\[3pt]
+\small Code: \url{https://github.com/tsuzakiii/jinen}\\
+\small Weights: \url{https://huggingface.co/tsuza/Jinen-2B-Base} \quad $\cdot$ \quad \url{https://huggingface.co/tsuza/Jinen-2B}}
+
+\date{\small December 16, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent Weight sharing increases the sequential depth of a Transformer without adding unique layer parameters, but naive recurrence introduces three coupled costs: reduced layer-specific parametric capacity, degradation of early token representations under repeated application of identical weights, and linear growth of the key-value (KV) cache with loop count $R$. We present \textbf{Jinen},\footnote{From the classical Japanese philosophical term \emph{jinen} (written as ``nature/spontaneity'' and read \emph{ji-nen} in Shinran's \emph{Matt\=osh\=o}, 1258: \emph{jinen h\=oni}), denoting order arising from underlying structure rather than forced contrivance.} a recurrent language model architecture that separates sequential circuit depth, static sparse memory, and sequence working-state cache into distinct mechanisms. The backbone executes a 2-layer \texttt{Prelude}, a shared 4-layer \texttt{Looped Core} for $R \in \{1, 2, 3\}$ passes, and a 2-layer \texttt{Coda}, combining single-group signed depth routing (\texttt{1G Diff-AttnRes}), a context-length-independent cross-token transition (\texttt{Bridge}), host-offloadable N-gram prefix tables (\texttt{CausalEngram v2}), loop-tied Mixture-of-Experts (MoE), and two-tier query-absorbed latent attention (\texttt{TALA-MLA}) with forgetting gates (\texttt{FoX}).
+
+In controlled 100M-parameter pretraining experiments on an identical optimization and attention stack, a 12-execution-layer looped model ($R=2$, $106.9\text{M}$ parameters) improves disjoint held-out negative log-likelihood (NLL) by $0.0285$ nats ($95\%$ CI $[0.0208, 0.0365]$) over a parameter-matched 8-layer model while trailing a FLOP-matched 12-layer non-shared model ($144.3\text{M}$ parameters) by $0.0184$ nats. Token-frequency decomposition shows that $45.9\%$ of this weight-sharing penalty occurs on the 100 most frequent tokens and only $2.8\%$ on rare tokens (ranks $8\text{k}$--$32\text{k}$). Zero-clipping only the negative depth coefficients of saved \texttt{1G Diff-AttnRes} checkpoints degrades 1,400-token exact copying by $7.2$--$8.2$ percentage points, while adding the $O(BD(R-1))$ \texttt{Bridge} raises multi-query associative recall (\texttt{MQAR}, $d=256$) from $6.5\%$ to $24.8\%$ (vs.\ $1.4\%$ for non-shared $12\text{L}$). In a 1.0B-token multilingual study, \texttt{Jinen-1B} matches the final validation loss of an AdamW-trained 12-layer GQA baseline in $607\text{M}$ tokens ($1.65\times$ token efficiency) at $2.04\times$ elapsed training time, and crosses over in batched $8\text{k}$ decoding ($B=64$, RTX 4090) to achieve $+66\%$ higher throughput at $3.19\times$ lower peak VRAM with zero GPU table memory. Finally, we train \textbf{Jinen-2B} ($1.970\text{B}$ unique parameters, $\sim 0.32\text{B}$ active/pass) from scratch on $11.76\text{B}$ raw tokens ($32\text{k}$ context, $\$339.16$), requiring $158.0\text{ MiB}$ of total KV and decay state at $32\text{k}$ ($R=2$) and $+46.0\text{ MiB}$ per additional 4-layer pass ($363.7\text{ tok/s}$ on one RTX 4090). Although base pretraining saturates at $R=2$, multi-teacher post-training (\textbf{Jinen-2B V5}, $\$10.06$) reduces Loop 2--3 MoE router overlap from $0.688$ to $0.566$ and produces $+0.0189$ nat third-pass gains in the highest-entropy code/tool decile. All positive results are reported alongside negative findings in spherical optimization, cache freezing, sparse cross-entropy, and post-training interference.
+\end{abstract}
+
+\vspace{0.2cm}
+{\small\tableofcontents}
+\newpage
+
+\section{Introduction}
+\label{sec:intro}
+
+A standard dense Transformer couples three distinct computational resources to layer count $L$ and hidden width $D$: (i) \emph{sequential depth}, the number of serial attention-and-MLP compositions applied per token; (ii) \emph{parametric storage}, the number of unique weights available to encode lexical statistics and domain knowledge; and (iii) \emph{working-state cache}, the per-token key-value (KV) tensors retained across sequence length $T$ and read from GPU high-bandwidth memory (HBM) at every autoregressive decode step. Reducing $L$ or $D$ for on-device deployment simultaneously contracts all three budgets.
+
+Looped or weight-tied Transformers \cite{dehghani2019universal,giannou2023looped,saunshi2025looped,inkling2026} decouple sequential depth from unique parameter count by iterating a shared block $R$ times between non-shared stem and tail layers. In practical deployment and scaling, however, naive weight tying encounters three structural problems:
+\begin{enumerate}
+    \item \textbf{Multi-pass KV cache multiplication.} Because hidden activations differ across passes $r \in \{1,\dots,R\}$, standard grouped-query attention (GQA) must store separate K and V vectors for every executed (layer, pass) pair $(\ell, r)$. A 4-layer core looped 3 times writes 12 layers of KV cache, eroding the memory savings that motivated weight sharing in the first place \cite{inkling2026}. Conversely, freezing KV writes after the first pass eliminates multi-pass refinement (\S\ref{sec:100m-neg}).
+    \item \textbf{Representation overwriting and convex contraction across depth.} Under standard residual updates $h_{s+1} = h_s + f(h_s)$, repeated application of identical matrices $f$ overwrites early token identity needed for exact in-context copying. Replacing standard residuals with non-negative depth attention \cite{kimi2025attnres} preserves access to early states, but restricts every layer input to the convex hull $\mathrm{conv}(h_0,\dots,h_s)$ of prior states.
+    \item \textbf{Unidentified locus of the weight-sharing penalty.} Tying middle layers reduces unique parameters relative to an equal-FLOP non-shared model. A widespread assumption is that this parameter reduction primarily impairs rare-word or factual memorization, motivating external lookup tables; yet without parameter-matched and FLOP-matched baselines on an identical training stack, depth gains and capacity losses remain confounded.
+\end{enumerate}
+
+This technical report documents \textbf{Jinen}, an empirical and systems study of recurrent sparse language models conducted across three scales:
+\begin{itemize}
+    \item \textbf{46+ controlled 100M-parameter pretraining runs (\S\ref{sec:100m})}, isolating parameter-matched non-looped ($8\text{L}$, $106.5\text{M}$), shared-loop ($R=2$: $106.9\text{M}$; $R=3$: $107.4\text{M}$), and FLOP-matched non-looped ($12\text{L}$, $144.3\text{M}$) models on a single modern stack, paired with saved-checkpoint interventions on signed depth routing.
+    \item \textbf{A 1.0B-token multilingual (Japanese, English, Code) study (\S\ref{sec:1b})}, comparing an AdamW GQA baseline (\texttt{Modern 12L}), a pure recurrent model without sparse memory (\texttt{Jinen-1B v1}), and the full architecture (\texttt{Jinen-1B v2}) across token efficiency, training wall-clock time, $2\times 2$ leave-one-out prefix-memory interventions, and RTX 4090 batched decode throughput.
+    \item \textbf{An end-to-end 1.970B-parameter, $32\text{k}$-context bilingual recurrent MoE model (\texttt{Jinen-2B}, \S\ref{sec:2b}--\S\ref{sec:posttrain})}, trained from scratch on $11.76\text{B}$ raw tokens for $\$339.16$ and post-trained across five iterations (\texttt{V1}--\texttt{V5}, $\$10.06$ for \texttt{V5}) to examine multi-pass router specialization, tool calling, long-context retrieval, and small-budget scaling limits.
+\end{itemize}
+
+Throughout the report, we enforce a strict separation between single-variable causal results, bundled system comparisons, and negative or confounded experiments. Where pretraining stopped at $11.76\text{B}$ tokens—roughly three orders of magnitude below $10\text{T}$--$28\text{T}$-token commercial small language models \cite{sarashina2025,lfm3_2026}—we report external reference benchmarks alongside explicit accuracy and systems splits rather than conflating architectural efficiency with total pretraining compute.
+
+\section{Related Work and Resource Accounting}
+\label{sec:related}
+
+\paragraph{Looped Transformers and Cross-Loop Expert Tying.}
+Universal Transformers \cite{dehghani2019universal} and subsequent theoretical analyses \cite{giannou2023looped,saunshi2025looped} established that weight-tied recurrence improves parameter efficiency on algorithmic and multi-step reasoning tasks. Recently, \texttt{Inkling-2-Mini} \cite{inkling2026} studied variable-loop curricula under a \texttt{Prelude--Looped Core--Coda} decomposition while noting that multi-pass KV cache growth remains an unresolved inference bottleneck. In Mixture-of-Experts models, \texttt{MiMiMo} \cite{mimimo2026} showed that tying heavy expert FFNs across recurrent passes while untying lightweight per-pass routers and normalization layers preserves pass specialization at minimal memory cost. \texttt{Jinen-2B} adopts this tied-expert, untied-router design and extends it by analyzing how post-training alters inter-pass router overlap (\S\ref{sec:2b-depth}).
+
+\paragraph{Latent KV Compression and Forgetting Gates.}
+Multi-Head Latent Attention (\texttt{MLA}) \cite{deepseekv2_2024} compresses per-layer KV activations into a low-rank latent vector and absorbs up-projections into query and output matrices during inference. Direct application of \texttt{MLA} to a looped core still writes a full latent vector on every loop pass, and in our 100M experiments naive low-rank \texttt{MLA} degraded average NLL by $+0.0846$ nats while improving exact copying (\S\ref{sec:100m-neg}). Our \texttt{TALA-MLA} factorizes the latent cache into a token-level base anchor written once and smaller pass-level residuals, stabilized by head-wise differential denoising (\texttt{AsymDiff}, adapted from Diff Transformer \cite{ye2024diff}), \texttt{SubNorm}, elementwise output gating \cite{lfm3_2026}, and \texttt{Forgetting Attention} (\texttt{FoX}) \cite{fox2025} scalar decay gates.
+
+\paragraph{Depth Routing, Conditional Memory, and Spherical Optimization.}
+Depth-wise attentive residuals \cite{kimi2025attnres} and multi-stream hyper-connections (\texttt{mHC}) \cite{beam2_2026} generalize standard residual connections by taking learned combinations of earlier layers. Whereas \texttt{Beam 2 Base} \cite{beam2_2026} pairs 4-stream norm-pinned \texttt{mHC} with spherical \texttt{MuonH} weight constraints, \texttt{Jinen} retains a single residual stream width via cumulative depth readout (\texttt{1G Diff-AttnRes}) with bounded signed weights, and we find empirically that \texttt{MuonH} degrades unpinned latent KV projections (\S\ref{sec:100m-neg}). For static lexical capacity, we adapt input-indexed N-gram lookup tables (\texttt{Engram}) \cite{engram2025} into a strictly causal, host-offloadable stem module (\texttt{CausalEngram v2}).
+
+\paragraph{Accounting Conventions.}
+Because recurrent, sparse, and host-offloaded models decouple parameter count from FLOPs and GPU memory, Table~\ref{tab:accounting} fixes the nine metrics used across all comparisons in this report.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Resource accounting definitions used across all sections.} Values in the right column correspond to \texttt{Jinen-2B} (\texttt{preset: diffloop\_v2\_moe\_2b}) at inference depths $R=2$ and $R=3$.}
+\label{tab:accounting}
+\footnotesize
+\setlength{\tabcolsep}{4.8pt}
+\begin{tabularx}{\textwidth}{l X l}
+\toprule
+\textbf{Metric} & \textbf{Operational Definition} & \textbf{Jinen-2B ($R=2 / R=3$)} \\
+\midrule
+Total unique params & All distinct learnable tensors (GPU core + tied head + Engram tables; excl.\ train-only MTP head) & $1{,}969{,}654{,}582$ ($1.970\text{B}$) \\
+GPU-resident params & Parameters kept in GPU HBM when \texttt{CausalEngram v2} resides in pinned host RAM & $1{,}270{,}604{,}086$ ($1.271\text{B}$) \\
+Active params / pass & Unique weights participating in a single token's pass (\texttt{Prelude} + 1 pass Top-2+Shared + \texttt{Coda}) & $315.7\text{M}$ ($\sim 0.32\text{B}$/pass) \\
+Execution depth $L_{\mathrm{exec}}$ & Total transformer blocks traversed sequentially: $L_{\mathrm{begin}} + R \cdot L_{\mathrm{mid}} + L_{\mathrm{end}}$ & $12\text{L}$ ($R=2$) / $16\text{L}$ ($R=3$) \\
+Forward compute & Non-embedding multiply-add FLOPs per token ($R=3$ increases forward FLOPs by $+27.5\%$) & $2.23$ / $2.84\text{ GFLOPs/tok}$ \\
+Raw vs.\ fwd tokens & Corpus tokens ingested vs.\ transformer sequence positions after early \texttt{TST v2} bag skipping & $11.76\text{B}$ raw / $9.63\text{B}$ fwd \\
+Working-state cache & Exact BF16 \texttt{TALA-MLA} latent KV + FP32 \texttt{FoX} cumulative log-decay state per token & $5{,}056$ / $6{,}528\text{ B/tok}$ \\
+Steady / peak VRAM & CUDA allocated memory during steady CUDA-Graph decode vs.\ peak prefill/decode workspace & $2.81\text{ GiB}$ (offload) / $4.12\text{ GiB}$ \\
+Throughput & End-to-end training $\text{tok/s}$ or $512$-prefill $\to 128$-decode median greedy $\text{tok/s}$ on named GPU & $363.7$ / $264.7\text{ tok/s}$ (4090) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Backbone Architecture}
+\label{sec:arch}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig1_architecture_tikz.pdf}
+    \caption{\textbf{Jinen backbone and operator schematics.} \textbf{(a)} The macro backbone maps tokens $x_{1:T}$ through tied embedding $E$, extracts the once-per-token base latent $c_t^{\mathrm{base}}$, runs a 2-layer \texttt{Prelude} with gated \texttt{CausalEngram v2} prefix lookups, iterates the 4-layer \texttt{Looped MoE Core} $R \in \{1,2,3\}$ times with an $O(BD(R-1))$ \texttt{Cross-Token Bridge}, and exits via a 2-layer \texttt{Coda} (with a stop-gradient $R=1$ branch). Every sublayer reads from cumulative depth bank $\mathcal{H}_s$ and appends its output back to $\mathcal{H}_{s+1}$. \textbf{(b)} Inside each attention sublayer, slot-specific $W_{s,(\ell,r)}$ writes compact pass latents while shared up-projections $U^K_\ell, U^V_\ell$ fold into query/output paths alongside \texttt{FoX} decay, \texttt{AsymDiff} noise subtraction, \texttt{SubNorm}, and sigmoid gating. \textbf{(c)} Single-group signed depth routing (\texttt{1G Diff-AttnRes}) and loop-tied 24-expert SwiGLU MoE. \textbf{Bottom:} Unrolled 16-block execution sequence for $R=3$.}
+    \label{fig:arch}
+\end{figure}
+
+\subsection{Macro Layout: Prelude, Looped Core, and Coda}
+\label{sec:arch-layout}
+
+Figure~\ref{fig:arch} illustrates the \texttt{Jinen} backbone. Let $x_{1:T} \in \{0,\dots,V-1\}^T$ denote a sequence tokenized with \texttt{DH-MinGram-65k} ($V=65{,}536$; Appendix~\ref{app:tok}). Tied embedding matrix $E \in \mathbb{R}^{V \times D}$ maps $x_t$ to initial state $h_{t,0} = E[x_t] \in \mathbb{R}^D$, initializing the cumulative depth bank $\mathcal{H}_{t,0} = [h_{t,0}]$. Execution proceeds across three stages:
+\begin{enumerate}
+    \item \textbf{Prelude (\texttt{Begin}, $L_{\mathrm{begin}}=2$ unique blocks, $B_0, B_1$).} Each block applies \texttt{TALA-MLA} attention followed by a dense SwiGLU FFN, preceded at entry by gated \texttt{CausalEngram v2} injection (\S\ref{sec:arch-engram}). Keeping the stem unshared separates local subword composition from iterative core refinement.
+    \item \textbf{Looped Core (\texttt{Middle}, $L_{\mathrm{mid}}=4$ shared blocks, $M_0,\dots,M_3$, iterated for $r = 1,\dots,R$).} Heavy attention projections ($W_q, W_{\mathrm{kpe}}, U^K, U^V, W_o$) and FFN/MoE expert matrices are shared across passes $r$, while lightweight \texttt{RMSNorm} gains, \texttt{TALA-MLA} stage down-projections $W_{s,(\ell,r)}$, and MoE routers $W_{\mathrm{router}}^{(\ell,r)}$ are indexed by loop slot $r \in \{1,\dots,R_{\max}\}$ ($R_{\max}=3$). At the start of pass $r \ge 2$, the \texttt{Cross-Token Bridge} injects a transformed summary of token $t-1$'s pass-$(r-1)$ state (\S\ref{sec:arch-bridge}).
+    \item \textbf{Coda (\texttt{End}, $L_{\mathrm{end}}=2$ unique blocks, $E_0, E_1$).} Maps iteratively refined core representations back into output logit space $z_t^{(R)} = E\,\mathrm{RMSNorm}(\tilde{h}_{t,S(R)}) \in \mathbb{R}^V$.
+\end{enumerate}
+
+At every attention and FFN/MoE sublayer, pre-normalized inputs pass through a short causal depthwise 1D convolution (\texttt{Canon-1D}, kernel size $k=3$, caching $k-1=2$ vectors per block at decode time) to provide local shift invariance without attention overhead. An $R$-pass forward executes $L_{\mathrm{exec}}(R) = 4 + 4R$ blocks ($8, 12, 16$ blocks for $R=1,2,3$) and $S(R) = 2 L_{\mathrm{exec}}(R)$ sublayer readout sites ($16, 24, 32$ block sites plus final readout).
+
+\subsection{Signed Cumulative Depth Routing (\texttt{1G Diff-AttnRes})}
+\label{sec:arch-res}
+
+Rather than updating a single overwritten vector $h_{s+1} = h_s + f_s(h_s)$, sublayer $s$ reads from the full history $\mathcal{H}_s = [h_0, h_1, \dots, h_s]^\top \in \mathbb{R}^{(s+1)\times D}$ via two learned single-group depth queries $q_s^+, q_s^- \in \mathbb{R}^D$ and depth biases $b_{s,i}^+, b_{s,i}^- \in \mathbb{R}$ (with recency initialization $b_{s,s}^+ = +2.0$):
+\begin{equation}
+\alpha_{s,i}^{\pm} = \frac{\exp\!\left(\langle \mathrm{RMSNorm}(h_i),\, q_s^{\pm}\rangle / \sqrt{D} + b_{s,i}^{\pm}\right)}{\sum_{j=0}^s \exp\!\left(\langle \mathrm{RMSNorm}(h_j),\, q_s^{\pm}\rangle / \sqrt{D} + b_{s,j}^{\pm}\right)}, \qquad i \in \{0,\dots,s\}.
+\label{eq:res-alpha}
+\end{equation}
+Let $h_{+,s} = \sum_{i=0}^s \alpha_{s,i}^+ h_i$ and $h_{-,s} = \sum_{i=0}^s \alpha_{s,i}^- h_i$. Given scalar parameter $\theta_s \in \mathbb{R}$ and cap $\lambda_{\max} = 0.5$, we define $\lambda_s = \lambda_{\max}\sigma(\theta_s) \in (0, 0.5)$ and form the sublayer input:
+\begin{equation}
+\tilde{h}_s = \sum_{i=0}^s w_{s,i}\, h_i = \frac{h_{+,s} - \lambda_s h_{-,s}}{1 - \lambda_s} = h_{+,s} + \frac{\lambda_s}{1 - \lambda_s}\bigl(h_{+,s} - h_{-,s}\bigr), \qquad w_{s,i} = \frac{\alpha_{s,i}^+ - \lambda_s \alpha_{s,i}^-}{1 - \lambda_s}.
+\label{eq:res-readout}
+\end{equation}
+The sublayer output $h_{s+1} = f_s(\tilde{h}_s)$ is appended directly to $\mathcal{H}_{s+1}$ using a pre-allocated zero-copy buffer in Triton.
+
+\begin{proposition}[Properties of \texttt{1G Diff-AttnRes}]
+\label{prop:res}
+For any state bank $\mathcal{H}_s \in \mathbb{R}^{(s+1)\times D}$ and $\lambda_s \in (0, 0.5)$, the readout operator~\eqref{eq:res-readout} satisfies:
+\begin{enumerate}
+    \item \emph{Affine invariance:} $\sum_{i=0}^s w_{s,i} = \frac{1 - \lambda_s}{1 - \lambda_s} = 1$. Writing $h_i = c + \delta_i$ for depth mean $c = \frac{1}{s+1}\sum_i h_i$ yields $\tilde{h}_s = c + \frac{1}{1-\lambda_s}(\delta_{+,s} - \lambda_s \delta_{-,s})$; shared offsets $c$ pass unscaled while signed depth differences extrapolate outside $\mathrm{conv}(h_0,\dots,h_s)$ whenever $\alpha_{s,i}^- > \alpha_{s,i}^+ / \lambda_s$.
+    \item \emph{Bounded $\ell_1$ amplification:} $\|w_s\|_1 = \sum_{i=0}^s |w_{s,i}| \le \frac{\sum_i \alpha_{s,i}^+ + \lambda_s \sum_i \alpha_{s,i}^-}{1 - \lambda_s} = \frac{1 + \lambda_s}{1 - \lambda_s} < 3$, with positive mass $\sum_{w_{s,i}>0} w_{s,i} \le \frac{1}{1-\lambda_s} < 2$. (In saved \texttt{Jinen-2B} weights, mean $\bar{\lambda}_s = 0.169$, giving $\|w_s\|_1 \approx 1.044$.)
+    \item \emph{Orthogonal equivariance:} Viewing $\tilde{h}_s = (w_s^\top \otimes I_D)\mathcal{H}_s$, for every orthogonal matrix $Q \in O(D)$ (with rotated queries $Q^\top q_s^{\pm}$), $\tilde{h}_s(\mathcal{H}_s Q) = \tilde{h}_s(\mathcal{H}_s) Q$. Partitioning channels into $G > 1$ groups with distinct weights $w_s^{(g)}$ breaks $O(D)$ equivariance to $\prod_{g=1}^G O(D/G)$.
+\end{enumerate}
+\end{proposition}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig2_absorbed_decode_tikz.pdf}
+    \caption{\textbf{Comparison of sequence cache decoding paths and the cross-token bridge lattice.} \textbf{(a)} Naive multi-pass GQA caches full K and V tensors at every $(\ell, r)$ site ($384.0\text{ MiB}$ at $R=2, 32\text{k}$; $+128.0\text{ MiB}$ per additional 4-layer pass). \textbf{(b)} \texttt{TALA-MLA} caches normalized $c_t^{\mathrm{base}}$ once per token ($640\text{ B/tok}$) and appends compact pass latents $(s_t^{(\ell,r)}, k_t^{\mathrm{pe}})$ ($+368\text{ B/tok/pass}$ incl.\ \texttt{FoX}); during decode, $U^K_{\mathrm{base},\ell}$ and $U^K_{\mathrm{stage},\ell}$ fold into current query $q_{T,h}^{\mathrm{nope}}$ at $O(1)$ sequence cost. \textbf{(c)} The \texttt{Cross-Token Bridge} transmits $u_{t-1}^{(r)}$ diagonally to token $t$'s pass-$(r+1)$ entry under EOS guard $\mathbb{I}[x_t \neq \mathrm{EOS}]$, retaining only $O(BD(R-1))$ state.}
+    \label{fig:decode}
+\end{figure}
+
+\subsection{Two-Tier Latent Attention (\texttt{TALA-MLA}), \texttt{AsymDiff}, and \texttt{FoX}}
+\label{sec:arch-mla}
+
+\paragraph{Two-Tier Latent Factorization.}
+At token $t$, \texttt{TALA-MLA} computes a single token-anchored base latent directly from initial embedding $h_{t,0}$, and a compact stage latent plus decoupled rotary key at each executed attention site $(\ell, r)$:
+\begin{align}
+c_t^{\mathrm{base}} &= \mathrm{RMSNorm}\bigl(W_{\mathrm{base}}\, h_{t,0}\bigr) \in \mathbb{R}^{d_b}, \label{eq:tala-base}\\
+s_{t,\ell}^{(r)} &= \mathrm{RMSNorm}\bigl(W_{s,(\ell,r)}\, x_{t,\ell}^{(r)}\bigr) \in \mathbb{R}^{d_s}, \qquad
+k_{t,\ell}^{\mathrm{pe},(r)} = \mathrm{RoPE}_t\bigl(\mathrm{RMSNorm}(W_{\mathrm{kpe},\ell}\, x_{t,\ell}^{(r)})\bigr) \in \mathbb{R}^{d_p}, \label{eq:tala-stage}
+\end{align}
+where $x_{t,\ell}^{(r)}$ is the \texttt{Canon-1D}-filtered readout state, and $(d_b, d_s, d_p) = (320, 96, 64)$ in \texttt{Jinen-2B} ($(256, 64, 32)$ in \texttt{100M}/\texttt{1B}). While stage down-projection $W_{s,(\ell,r)} \in \mathbb{R}^{d_s \times D}$ is untied per pass slot $r$, reconstruction matrices $U^K_{\mathrm{base},\ell}, U^V_{\mathrm{base},\ell} \in \mathbb{R}^{(H_{kv} d_{\mathrm{nope}}) \times d_b}$ and $U^K_{\mathrm{stage},\ell}, U^V_{\mathrm{stage},\ell} \in \mathbb{R}^{(H_{kv} d_{\mathrm{nope}}) \times d_s}$ are shared across passes of physical layer $\ell$ and parameterized with row-wise weight normalization to stabilize latent reconstruction norms ($d_h = 128 = d_{\mathrm{nope}} + d_p = 64 + 64$). Non-positional keys and values for KV group $g \in \{1,\dots,H_{kv}\}$ are linear sums:
+\begin{equation}
+K_{t,\ell,g}^{\mathrm{nope},(r)} = U^K_{\mathrm{base},\ell,g}\, c_t^{\mathrm{base}} + U^K_{\mathrm{stage},\ell,g}\, s_{t,\ell}^{(r)} \in \mathbb{R}^{d_{\mathrm{nope}}}, \qquad
+V_{t,\ell,g}^{(r)} = U^V_{\mathrm{base},\ell,g}\, c_t^{\mathrm{base}} + U^V_{\mathrm{stage},\ell,g}\, s_{t,\ell}^{(r)} \in \mathbb{R}^{d_h}.
+\label{eq:tala-kv}
+\end{equation}
+
+\paragraph{Query-Absorbed Decoding.}
+Because $\mathrm{RMSNorm}$ is applied \emph{before} writing $c_t^{\mathrm{base}}$ and $s_{t,\ell}^{(r)}$ to the cache and no nonlinearity or rotary transform sits between cached latents and~\eqref{eq:tala-kv}, decoding at step $T$ folds $U^K$ into current query $q_{T,h} = [q_{T,h}^{\mathrm{nope}}; q_{T,h}^{\mathrm{pe}}]$ ($g = g(h)$):
+\begin{equation}
+\big\langle q_{T,h}^{\mathrm{nope}},\, K_{j,\ell,g}^{\mathrm{nope},(r)}\big\rangle
+= \Big\langle \underbrace{(U^K_{\mathrm{base},\ell,g})^\top q_{T,h}^{\mathrm{nope}}}_{\hat{q}_{T,h}^{\mathrm{base}} \in \mathbb{R}^{d_b}},\, c_j^{\mathrm{base}} \Big\rangle
++ \Big\langle \underbrace{(U^K_{\mathrm{stage},\ell,g})^\top q_{T,h}^{\mathrm{nope}}}_{\hat{q}_{T,h}^{\mathrm{stage}} \in \mathbb{R}^{d_s}},\, s_{j,\ell}^{(r)} \Big\rangle, \qquad 1 \le j \le T.
+\label{eq:absorb}
+\end{equation}
+Attention weights $a_{T,j}^{(h)}$ aggregate latent expectations $\bar{c}_h = \sum_{j=1}^T a_{T,j}^{(h)} c_j^{\mathrm{base}}$ and $\bar{s}_h = \sum_{j=1}^T a_{T,j}^{(h)} s_{j,\ell}^{(r)}$, after which $V_{T,h} = U^V_{\mathrm{base},\ell,g}\bar{c}_h + U^V_{\mathrm{stage},\ell,g}\bar{s}_h$ is evaluated once at $O(1)$ cost in $T$ (Figure~\ref{fig:decode}b).
+
+\paragraph{Asymmetric Differential Denoising (\texttt{AsymDiff}) and \texttt{FoX} Document Reset.}
+For each KV group $g$ ($H_{kv}=2$ in \texttt{Jinen-2B}), we allocate $4$ signal query heads and $1$ shared noise query head ($H_q = 10$ signal heads, $H_{\mathrm{noise}} = 2$ noise heads, $H_{\mathrm{tot}} = 12$ total attention distributions). Each distribution incorporates cumulative \texttt{FoX} log-forget gates $F_{t,m} = \sum_{u=1}^t \log \sigma(w_{f,m}^\top x_u)$ ($m \in \{1,\dots,H_{\mathrm{tot}}\}$), where $\log \sigma$ is clamped to $-80.0$ whenever $x_u = \text{\texttt{<|endoftext|>}}$, zeroing cross-document attention ($\exp(-80) \approx 1.8 \times 10^{-35}$). Signal head $h$ subtracts its group's noise distribution $a_{t,j}^{(\mathrm{noise}(g))}$ prior to value projection and applies head-wise \texttt{SubNorm} plus an elementwise sigmoid gate:
+\begin{equation}
+o_{t,h} = \mathrm{SubNorm}_h\!\Bigl(U^V_{\mathrm{base},\ell,g}\bigl(\bar{c}_h^{\mathrm{sig}} - \lambda_{\ell,h}\bar{c}_g^{\mathrm{noise}}\bigr) + U^V_{\mathrm{stage},\ell,g}\bigl(\bar{s}_h^{\mathrm{sig}} - \lambda_{\ell,h}\bar{s}_g^{\mathrm{noise}}\bigr)\Bigr), \qquad
+y_t = W_o\bigl(\sigma(W_g x_t) \odot [o_{t,1};\dots;o_{t,H_q}]\bigr).
+\label{eq:asymdiff}
+\end{equation}
+
+\begin{theorem}[Working-State Cache Footprint of \texttt{TALA-MLA + FoX}]
+\label{thm:cache}
+For $L_{\mathrm{begin}}=2, L_{\mathrm{mid}}=4, L_{\mathrm{end}}=2$ ($4 + 4R$ executed attention blocks), BF16 ($2$-byte) latent vectors $(d_b, d_s, d_p)$, and FP32 ($4$-byte) \texttt{FoX} cumulative prefix logs across $H_{\mathrm{tot}}$ attention distributions per block, the per-token sequence working state is
+\begin{equation}
+K(R) = 2 d_b + (4 + 4R)\bigl[2(d_s + d_p) + 4 H_{\mathrm{tot}}\bigr] \;\; \mathrm{bytes/token}.
+\label{eq:cache}
+\end{equation}
+\end{theorem}
+\begin{proof}
+Base anchor $c_t^{\mathrm{base}} \in \mathbb{R}^{d_b}$ is stored once per token in BF16 ($2d_b$ bytes). Each of the $4 + 4R$ executed attention blocks appends $s_{t,\ell}^{(r)} \in \mathbb{R}^{d_s}$ and $k_{t,\ell}^{\mathrm{pe},(r)} \in \mathbb{R}^{d_p}$ in BF16 ($2(d_s + d_p)$ bytes) and one FP32 cumulative log-decay scalar for each of the $H_{\mathrm{tot}}$ signal and noise distributions ($4 H_{\mathrm{tot}}$ bytes). Summing over blocks yields~\eqref{eq:cache}.
+\end{proof}
+
+Substituting \texttt{Jinen-2B} dimensions ($d_b=320, d_s=96, d_p=64, H_{\mathrm{tot}}=12$) gives $K(R) = 640 + (4+4R)(320 + 48) = 640 + 1{,}472(1+R)$ bytes/token: $3{,}584\text{ B/tok}$ ($112.0\text{ MiB}$ at $T=32{,}768$) for $R=1$, $5{,}056\text{ B/tok}$ ($158.0\text{ MiB}$) for $R=2$, and $6{,}528\text{ B/tok}$ ($204.0\text{ MiB}$) for $R=3$ (Table~\ref{tab:cache}). At $R=2$ (12 execution blocks), \texttt{Jinen-2B}'s working state is $2.43\times$ smaller than a matched-shape 12-layer GQA cache ($H_{kv}=2, d_h=128$, $12{,}288\text{ B/tok} = 384.0\text{ MiB}$), and an additional 4-layer recurrent pass adds $+46.0\text{ MiB}$ across $32{,}768$ tokens.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Exact per-token and $32\text{k}$-context working-state cache footprint.} Matched GQA assumes $H_{kv}=2, d_h=128$ in BF16.}
+\label{tab:cache}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Architecture / Depth} & \textbf{Exec.\ Blocks} & \textbf{KV (B/tok)} & \textbf{FoX (B/tok)} & \textbf{Total (B/tok)} & \textbf{$32\text{k}$ Cache (MiB)} \\
+\midrule
+Jinen-2B ($R=1$, Instant) & $8$ & $3{,}200$ & $384$ & $3{,}584$ & $112.0$ \\
+Jinen-2B ($R=2$, Default) & $12$ & $4{,}480$ & $576$ & $5{,}056$ & $158.0$ \\
+Jinen-2B ($R=3$, Deep) & $16$ & $5{,}760$ & $768$ & $6{,}528$ & $204.0$ \\
+\midrule
+Matched-Shape $12\text{L}$ GQA ($H_{kv}=2$) & $12$ & $12{,}288$ & $0$ & $12{,}288$ & $384.0$ \\
+Matched-Shape $16\text{L}$ GQA ($H_{kv}=2$) & $16$ & $16{,}384$ & $0$ & $16{,}384$ & $512.0$ \\
+\texttt{LFM2.5-1.2B} (Hybrid Conv + GQA) & $16$ & $12{,}291$ & $0$ & $12{,}291$ & $384.1$ \\
+Uncompressed $12\text{L}$ MHA ($H=10$) & $12$ & $61{,}440$ & $0$ & $61{,}440$ & $1{,}920.0$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Additive Cross-Token Bridge}
+\label{sec:arch-bridge}
+
+Vertical recurrence alone forces token $t$ in pass $r+1$ to attend back through softmax attention to observe features computed by token $t-1$ in pass $r$. As shown in Figure~\ref{fig:decode}c, at the entry of core pass $r+1$ ($r \in \{1,\dots,R-1\}$), we add a zero-initialized bottleneck MLP $\phi_r : \mathbb{R}^D \to \mathbb{R}^D$ (rank $D/4$) applied to the preceding token's pass-$r$ core output $u_{t-1}^{(r)}$:
+\begin{equation}
+h_{t,\mathrm{entry}}^{(r+1)} \leftarrow h_{t,\mathrm{entry}}^{(r+1)} + \mathbb{I}[x_t \neq \mathrm{EOS}] \cdot W_{\mathrm{up}}^{(r)}\,\mathrm{SiLU}\!\left(W_{\mathrm{down}}^{(r)}\,\mathrm{RMSNorm}\bigl(u_{t-1}^{(r)}\bigr)\right).
+\label{eq:bridge}
+\end{equation}
+Masking on current position $x_t \neq \mathrm{EOS}$ prevents boundary bleed across packed documents. During incremental generation, only the immediately preceding token's $(R-1)$ vectors $u_{t-1}^{(1..R-1)}$ are buffered—an $O(BD(R-1))$ tensor ($5.0\text{ KiB}$ at $B=1, D=1280, R=3$) independent of sequence length $T$.
+
+\subsection{Input-Deterministic Prefix Memory (\texttt{CausalEngram v2}) and Loop-Tied MoE}
+\label{sec:arch-engram}
+
+\paragraph{Host-Offloadable \texttt{CausalEngram v2}.}
+Before \texttt{Prelude} blocks $B_0$ and $B_1$ ($B_1$ only in \texttt{1B}), we retrieve 2-gram $(x_{t-1}, x_t)$ and 3-gram $(x_{t-2}, x_{t-1}, x_t)$ embeddings from a table $T_{\mathrm{eng}} \in \mathbb{R}^{M \times d_e}$ ($M = 1{,}365{,}333, d_e = 256$ per site in \texttt{Jinen-2B}, $699{,}050{,}496$ parameters across 2 sites) using two independent multiplicative-XOR hashes per N-gram order (masked across any prefix crossing \texttt{EOS}):
+\begin{equation}
+e_t = \frac{1}{4}\sum_{n \in \{2,3\}} \sum_{k=1}^2 T_{\mathrm{eng}}\bigl[\mathrm{hash}_{n,k}(x_{t-n+1:t}) \bmod M\bigr], \qquad
+h_t \leftarrow h_t + \sigma(W_{g,\mathrm{eng}} h_t) \odot (W_{\mathrm{proj},\mathrm{eng}}\, e_t).
+\label{eq:engram}
+\end{equation}
+Because $\mathrm{hash}_{n,k}$ depends exclusively on input token IDs, $T_{\mathrm{eng}}$ can remain in pinned CPU RAM during GPU decoding ($0\text{ MiB}$ GPU table allocation). Prior to CUDA-Graph replay, the host gathers and sums the four $256\text{d}$ BF16 rows per site into a compact $1{,}024\text{ B/tok}$ staging buffer ($512\text{ B/tok}$ in \texttt{1B}) transferred over PCIe on the active stream.
+
+\paragraph{Loop-Tied Mixture-of-Experts.}
+In \texttt{Jinen-2B}, each of the 4 core blocks contains $E_{\mathrm{routed}}=24$ shared SwiGLU experts (intermediate width $1120$) and $1$ always-active shared SwiGLU expert ($1{,}038{,}090{,}240$ expert parameters total). Pass $r$ at block $\ell$ computes untied router logits $g_{t,\ell}^{(r)} = W_{\mathrm{router}}^{(\ell,r)} \mathrm{RMSNorm}(\tilde{h}_t) \in \mathbb{R}^{24}$ with auxiliary-loss-free bias balancing $b_\ell^{(r)}$ during pretraining (and router $z$-loss $10^{-4}$), selecting \texttt{Top-2} experts $(e_1, e_2)$ with normalized weights $p_{e_1} + p_{e_2} = 1$. Thus $99.5\%$ of core FFN weights are reused across passes while each pass learns its own routing distribution.
+
+\section{Training Objectives, Optimization, and Kernel Implementation}
+\label{sec:train}
+
+\subsection{Variable-Depth Objective, Detached $R=1$ Exit, and Router Warm-Cloning}
+\label{sec:train-obj}
+
+To support runtime selection among $R \in \{1, 2, 3\}$ from a single checkpoint without degrading deep passes, trunk gradients flow only through $R \ge 2$. On a step with active maximum depth $R_{\mathrm{step}} \in \{2, 3\}$, let $p_r(\cdot \mid x_{\le t})$ denote next-token probabilities from depth $r$. The $R=1$ exit applies stop-gradient $\mathrm{sg}(\mathcal{H}_{s(R=1)})$ to the post-Loop-1 state bank so its cross-entropy loss updates only the $R=1$ readout query and \texttt{Coda}; on $R_{\mathrm{step}}=3$ steps, a single 3-pass forward computes all three exits and distills $p_3$ into $p_2$:
+\begin{equation}
+\mathcal{L} = \mathcal{L}_{\mathrm{CE}}\bigl(p_{R_{\mathrm{step}}}\bigr) + \gamma_2\,\mathbb{I}[R_{\mathrm{step}}=3]\Bigl(\mathcal{L}_{\mathrm{CE}}(p_2) + \beta_{\mathrm{KL}}\,D_{\mathrm{KL}}\bigl(\mathrm{sg}(p_3)\,\|\,p_2\bigr)\Bigr) + \gamma_1\,\mathcal{L}_{\mathrm{CE}}\bigl(p_1^{\mathrm{detached}}\bigr) + \gamma_{\mathrm{MTP}}\,\mathcal{L}_{\mathrm{MTP}}.
+\label{eq:varloop-loss}
+\end{equation}
+During the first 300 warmup steps, all recurrent passes share Slot-1 routers and norms so shared MoE experts establish a coherent specialization map before step-300 warm-cloning copies Slot 1 into Slot 2 and unties router evolution.
+
+\subsection{3D-Batched \texttt{Turbo-Muon}, Auto-Hybrid Vocabulary CE, and \texttt{TST v2}}
+\label{sec:train-sys}
+
+\paragraph{3D-Batched \texttt{Turbo-Muon}.}
+Matrix parameters (including tied embedding $E$, which degraded NLL by $+0.0609$ nats when moved to AdamW under \texttt{sym\_compat\_optim} in \texttt{r7b}) are optimized with 4-iteration AOL-preconditioned Polar Express orthogonalization (\texttt{Turbo-Muon}) and Cautious Weight Decay ($\mathrm{wd}=0.018$, decaying only coordinates aligned in sign with the update). Grouping 82 matrices by shape into six batched 3D tensors $[K, R, C]$ reduces orthogonalization overhead from $121.5\text{ ms/step}$ ($39.8\%$ of step time) to $\sim 25\text{ ms/step}$. Under $8\times\text{H100}$ data parallelism, single-tensor vocabulary matrices avoid $8\times$ zero-padded $1.28\text{ GiB}$ \texttt{all\_gather} via rank-0 orthogonalization and a $160\text{ MiB}$ broadcast.
+
+\paragraph{Auto-Hybrid FP32-LSE Cross-Entropy vs.\ Sparse Cut-CE.}
+Materializing full FP32 logits for $[B \cdot T, 65{,}536]$ consumes $>2\text{ GiB}$ per exit. Evaluating sparse tile-pruned Cut Cross-Entropy (\texttt{CCE}) on real Japanese token distributions revealed two practical hazards (Table~\ref{tab:sys-kernels}, Appendix~\ref{app:cce}): (1) pruning tiles at $\epsilon = 10^{-4}$ drops up to $99.78\%$ of near-uniform early-training probability mass and runs $4.53\times$ \emph{slower} than dense chunked GEMMs on unsorted natural-language logits ($143.78\text{ ms}$ vs.\ $31.72\text{ ms}$) due to irregular backward gathers; and (2) storing forward $\mathrm{LogSumExp}$ in FP32 while recomputing backward logits in BF16 produces rounding error $\delta_y > -\log p_y$ on high-confidence targets, causing $\hat{p}_y = p_y e^{\delta_y} > 1$ and flipping the sign of $\partial \mathcal{L}/\partial z_y = \hat{p}_y - 1$ (observed empirically as $-0.0068 \to +0.0490$). Our \textbf{Auto-Hybrid CE} sets $\epsilon = 0.0$ in production and retains FP32 chunked logits/gradients ($512$--$1{,}024$ tokens/chunk), achieving exact gradients at $31.72\text{ ms}$ ($1.40\times$ faster than standard chunked CE).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Training kernel microbenchmarks and equal-wall-clock \texttt{TST v2} validation} (Round 12B). Cross-entropy benchmarked at $8{,}192 \times 65{,}536$ on Japanese token distributions.}
+\label{tab:sys-kernels}
+\scriptsize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{lrrrr|lrr}
+\toprule
+\textbf{65k Vocab Loss Kernel} & \textbf{Fwd} & \textbf{Bwd} & \textbf{Total} & \textbf{Peak Mem} & \textbf{TST v2 A/B ($\sim 440\text{s}$)} & \textbf{Fixed $s{=}1$} & \textbf{Sandwich} \\
+\midrule
+Standard Chunked CE & $11.94\text{ ms}$ & $32.50\text{ ms}$ & $44.44\text{ ms}$ & $511.0\text{ MiB}$ & Optimizer Steps & $223$ & $251$ \\
+Sparse CCE ($\epsilon=10^{-4}$) & $7.68\text{ ms}$ & $136.10\text{ ms}$ & $143.78\text{ ms}$ & $548.2\text{ MiB}$ & Raw / Fwd Tokens & $14.6 / 14.6\text{M}$ & $20.6 / 16.5\text{M}$ \\
+\textbf{Auto-Hybrid FP32 CE} & $7.74\text{ ms}$ & $\mathbf{23.98\text{ ms}}$ & $\mathbf{31.72\text{ ms}}$ & $767.3\text{ MiB}$ & Held-Out $R{=}2$ NLL (BPB) & $5.0800$ ($1.560$) & $\mathbf{5.0107}$ ($\mathbf{1.539}$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Document-Guarded Token Skipping (\texttt{TST v2}) and Triton Decode Kernels.}
+During the early high-entropy phase of Stage-1 pretraining, \texttt{TST v2} pools adjacent stride-2 token pairs before returning to stride $1$ for full-resolution convergence. Naive stride-2 pooling leaks features across \texttt{[prev\_doc\_end, <|endoftext|>]} bags, bypassing \texttt{FoX (-80)} isolation; \texttt{TST v2} masks pre-EOS inputs (including \texttt{Engram} hashes) and post-EOS targets inside straddling bags, yielding a $-0.0692$ nat improvement in equal-time ($440\text{s}$) testing (Table~\ref{tab:sys-kernels}). For inference, we fuse \texttt{[W\_q; W\_stage; W\_kpe; W\_forget; W\_lambda; W\_out\_gate]} into a single \texttt{6-in-1} GEMM, execute 33 query-absorption/norm/RoPE/FoX steps in \texttt{\_tala\_mla\_decode\_prep\_kernel}, and pair early-exit Split-K latent decoding with a fused \texttt{\_asym\_diff\_subnorm\_gate\_kernel} epilogue.
+
+\section{Controlled 100M-Scale Pretraining Experiments}
+\label{sec:100m}
+
+\subsection{Experimental Protocol and Paired Bootstrap Evaluation}
+\label{sec:100m-proto}
+
+All Round 1--10 controlled runs train at the $100\text{M}$-parameter scale on identical English token streams and are evaluated on a strictly disjoint $131{,}072$-token ($256 \times 512$) Fresh Holdout using paired 1,000-sample block-bootstrap $95\%$ confidence intervals over window-level loss differences, supplemented by teacher-forced 16-token suffix top-1 accuracy on $1{,}400$-token intra-document Copy, synthetic Multi-Query Associative Recall (\texttt{MQAR}, distances $d \in \{256, 1024\}$), and 2-hop pointer chasing.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig3_100m_study.pdf}
+    \caption{\textbf{Controlled 100M-scale experiments and saved-checkpoint depth-routing telemetry.} \textbf{(a)} Forward FLOPs per token vs.\ disjoint Fresh Holdout NLL across parameter-matched non-looped $8\text{L}$ (\texttt{r10b}), shared-loop $R=2, 3$ (\texttt{r9a}, \texttt{r9d@3}, \texttt{r9e +Bridge}), FLOP-matched non-looped $12\text{L}$ (\texttt{r10a}), and stochastic variable-loop CE (\texttt{r10c}); marker size scales with unique parameters. \textbf{(b)} Vocabulary-rank decomposition of the $+0.0194$ nat Fresh Holdout penalty of \texttt{r9a} ($106.9\text{M}$) relative to iso-FLOP $12\text{L}$ \texttt{r10a} ($144.3\text{M}$), showing weighted contribution (left axis, $\%$-share labeled) and unweighted per-token $\Delta$NLL (right axis). \textbf{(c)} Diagnostic 3 telemetry across readout sites $s=1\dots 12$: expected cosine alignment $A_s = \mathbb{E}[\cos(h_+-h_-, h_s-h_{s-1})]$ and mean negative weight mass $m_{-,s}$.}
+    \label{fig:100m}
+\end{figure}
+
+\subsection{Parameter-Matched vs.\ Compute-Matched Recurrence and Frequency Anatomy}
+\label{sec:100m-main}
+
+Table~\ref{tab:100m-main} and Figure~\ref{fig:100m}a isolate recurrence with \texttt{Turbo-Muon}, \texttt{Wide-128 Gated TALA-MLA}, \texttt{FoX}, \texttt{1G Diff-AttnRes}, and auxiliary \texttt{Soft-MTP} held identical across every run:
+\begin{itemize}
+    \item \textbf{Fixed parameter budget ($8\text{L} \to \text{Loop } R=2, 3$):} Looping the 4-layer core twice (\texttt{r9a}, $106.9\text{M}$, $352.4\text{ MFLOPs/tok}$) improves validation NLL by $-0.02854$ nats ($95\%$ CI $[-0.0365, -0.0208]$; Fresh Holdout $-0.0199$ nats) over non-looped $8\text{L}$ (\texttt{r10b}, $106.5\text{M}$, $254.6\text{ MFLOPs/tok}$) and increases $1{,}400$-token copy from $53.52\%$ to $67.77\%$. A third pass (\texttt{r9d@3}, $107.4\text{M}$, $449.4\text{ MFLOPs/tok}$) improves validation NLL by $-0.04463$ nats over $8\text{L}$ and reaches $70.31\%$ copy.
+    \item \textbf{Fixed forward compute ($\text{Loop } R=2 \text{ vs.\ Non-Loop } 12\text{L}$):} Compared against non-looped $12\text{L}$ (\texttt{r10a}, $144.3\text{M}$—so \texttt{r9a} uses $-25.9\%$ fewer unique parameters, or \texttt{r10a} uses $+35.0\%$ more), \texttt{r9a} incurs a $+0.01838$ nat validation penalty ($+0.01942$ nats on Fresh Holdout). Spending $+27.5\%$ additional forward compute via $R=3$ (\texttt{r9d@3}) closes this gap to statistical indistinguishability ($+0.00229$ nats Val, $95\%$ CI $[-0.0037, +0.0083]$; $-0.0046$ nats ahead on Fresh Holdout).
+    \item \textbf{Where the sharing penalty actually resides:} Stratifying \texttt{r9a} minus \texttt{r10a} ($+0.01942$ nats on Fresh Holdout) across four unigram frequency tiers (Figure~\ref{fig:100m}b) shows that per-token $\Delta$NLL varies only modestly across ranks ($+0.0205, +0.0156, +0.0232, +0.0092$ nats from rank $1$--$100$ down to $8\text{k}$--$32\text{k}$—in fact smallest on the rarest tier). Weighted by token occurrence, top-100 stopwords/function tokens ($43.4\%$ of corpus tokens) account for \textbf{$45.9\%$} ($+0.00892$ nats) of the gap, ranks $101$--$1\text{k}$ for $19.1\%$, ranks $1\text{k}$--$8\text{k}$ for $32.1\%$, and rare tokens ($8\text{k}$--$32\text{k}$, $5.9\%$ of tokens) for only \textbf{$2.8\%$} ($+0.00054$ nats). Weight tying in the middle core primarily constrains fine-grained distributional calibration on frequent syntactic contexts rather than causing catastrophic rare-token forgetting.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Controlled 100M-scale comparison of non-looped and looped models on an identical \texttt{r9/r10} stack.}}
+\label{tab:100m-main}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llrrrrrrr}
+\toprule
+\textbf{Run ID} & \textbf{Topology} & \textbf{Params} & \textbf{Fwd FLOPs} & \textbf{Val NLL} & \textbf{Fresh NLL (95\% CI)} & \textbf{1.4k Copy} & \textbf{MQAR $d256$} & \textbf{2-Hop} \\
+\midrule
+\texttt{r10b} & Non-Loop $8\text{L}$ & $106.5\text{M}$ & $254.6\text{M}$ & $3.3776$ & $3.4001\;[3.348, 3.452]$ & $53.52\%$ & $1.76\%$ & $1.56\%$ \\
+\texttt{r9a} & Loop $2{+}4{\times}2{+}2$ & $106.9\text{M}$ & $352.4\text{M}$ & $3.3491$ & $3.3802\;[3.328, 3.432]$ & $67.77\%$ & $6.54\%$ & $2.34\%$ \\
+\texttt{r9e} & \texttt{r9a} + \texttt{Bridge} ($R{=}2$) & $108.1\text{M}$ & $354.0\text{M}$ & $3.3396$ & $3.3691\;[3.317, 3.421]$ & $67.38\%$ & \textbf{24.81\%} & $1.17\%$ \\
+\texttt{r9d@2} & Varloop ($R{=}2$ exit) & $107.4\text{M}$ & $352.4\text{M}$ & $3.3447$ & $3.3734\;[3.321, 3.425]$ & $68.36\%$ & $9.77\%$ & $1.95\%$ \\
+\texttt{r9d@3} & Varloop ($R{=}3$ exit) & $107.4\text{M}$ & $449.4\text{M}$ & $3.3330$ & \textbf{3.3562}\;$[3.304, 3.408]$ & \textbf{70.31\%} & $13.48\%$ & $1.95\%$ \\
+\texttt{r10a} & Non-Loop $12\text{L}$ & $144.3\text{M}$ & $353.0\text{M}$ & \textbf{3.3307} & $3.3608\;[3.309, 3.413]$ & $69.34\%$ & $1.37\%$ & \textbf{2.73\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Single-Variable Effect of the \texttt{Cross-Token Bridge}.}
+Adding only the $O(BD(R-1))$ \texttt{Bridge} (\texttt{r9a} $\to$ \texttt{r9e}, Table~\ref{tab:100m-main}) lowers Fresh Holdout NLL by $-0.01109$ nats ($95\%$ CI $[-0.01571, -0.00647]$) and raises \texttt{MQAR} ($d=256$) from $6.54\%$ to $24.81\%$ ($d=1024$: $0.39\% \to 3.71\%$), outperforming non-shared $12\text{L}$ ($1.37\%$). At the same time, 2-hop pointer accuracy does not improve ($2.34\% \to 1.17\%$), indicating that \texttt{Bridge} assists multi-token key assembly across adjacent positions $(t-1, t)$ rather than arbitrary non-local multi-hop graph traversal.
+
+\subsection{Saved-Checkpoint Zero-Clipping Intervention on \texttt{1G Diff-AttnRes}}
+\label{sec:100m-res}
+
+To test whether negative coefficients $w_{s,i} < 0$ in~\eqref{eq:res-readout} play an active causal role beyond positive depth reweighting, we evaluated saved \texttt{fox\_tala} and \texttt{r9a} checkpoints under two inference-time hooks without retraining (Table~\ref{tab:100m-res}): (i) \texttt{clip\_nonneg}, setting $w_{s,i}^{\mathrm{clip}} = \max(w_{s,i}, 0) / \sum_j \max(w_{s,j}, 0)$ (removing only negative weights), and (ii) \texttt{pos\_branch\_only}, setting $\lambda_s \leftarrow 0$ ($w_{s,i} = \alpha_{s,i}^+$).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Training-time residual ablations (Round 4B) and saved-checkpoint zero-clipping interventions (Diagnostic 3)} on the $131{,}072$-token Fresh Holdout and $1{,}400$-token intra-document Copy probe ($0.00\%$ cross-EOS leakage on all rows).}
+\label{tab:100m-res}
+\scriptsize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{llrrr}
+\toprule
+\textbf{Checkpoint / Control} & \textbf{Mode / Intervention} & \textbf{Val / Fresh NLL} & \textbf{Paired $\Delta$NLL (95\% CI)} & \textbf{1,400-tok Copy (NLL)} \\
+\midrule
+Round 4B Retrained & Standard Residual ($h + \Delta$) & $3.3956$ (Val) & $+0.0290$ vs.\ \texttt{1G Diff} & $5.86\%$ ($8.19$) \\
+Round 4B Retrained & \texttt{6G Cum-Diff-MHAR} ($6$ groups) & $3.3816$ (Val) & $+0.0150$ vs.\ \texttt{1G Diff} & $11.91\%$ ($7.54$) \\
+\texttt{pos\_attn\_res\_fox\_tala} & Retrained $\lambda_s \equiv 0$ baseline & $3.3955$ (Fresh) & $+0.0033\;[-0.0015, +0.0080]$ & $20.90\%$ ($7.08$) \\
+\midrule
+\texttt{fox\_tala} (Saved) & \texttt{full} (\texttt{1G Diff-AttnRes}) & $3.3923$ (Fresh) & Reference & $31.84\%$ ($5.53$) \\
+\texttt{fox\_tala} (Saved) & \texttt{clip\_nonneg} ($w_i \ge 0$ renorm.) & $3.3983$ (Fresh) & $+0.0061\;[+0.0052, +0.0069]$ & $24.61\%$ ($6.01$) \\
+\texttt{fox\_tala} (Saved) & \texttt{pos\_branch\_only} ($\lambda_s \leftarrow 0$) & $3.4676$ (Fresh) & $+0.0754\;[+0.0721, +0.0787]$ & $5.27\%$ ($8.24$) \\
+\midrule
+\texttt{r9a\_fused\_turbo} (Saved) & \texttt{full} (\texttt{1G Diff-AttnRes}) & $3.3802$ (Fresh) & Reference & $67.58\%$ ($2.66$) \\
+\texttt{r9a\_fused\_turbo} (Saved) & \texttt{clip\_nonneg} ($w_i \ge 0$ renorm.) & $3.3911$ (Fresh) & $+0.0110\;[+0.0098, +0.0121]$ & $59.38\%$ ($3.16$) \\
+\texttt{r9a\_fused\_turbo} (Saved) & \texttt{pos\_branch\_only} ($\lambda_s \leftarrow 0$) & $3.4787$ (Fresh) & $+0.0985\;[+0.0948, +0.1022]$ & $38.87\%$ ($4.59$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Removing only negative weights (\texttt{clip\_nonneg}) degrades Fresh Holdout NLL by $+0.00607$ nats on \texttt{fox\_tala} and $+0.01097$ nats on \texttt{r9a} (both $95\%$ CIs strictly above zero) and reduces $1{,}400$-token copy accuracy by $-7.23\text{ pp}$ and $-8.20\text{ pp}$; retraining with $\lambda_s \equiv 0$ (\texttt{pos\_attn\_res\_fox\_tala}) recovers most average NLL ($+0.00329$ nats) but still trails by $-10.94\text{ pp}$ on $1{,}400$-token copy ($20.90\%$ vs.\ $31.84\%$). Figure~\ref{fig:100m}c shows why: negative mass $m_{-,s} = \sum_i \max(-w_{s,i}, 0)$ is zero at shallow sites ($s \le 3$) and activates on $99.5\%$--$100.0\%$ of tokens at deep sites ($s=9..12$, reaching $m_{-,12}=0.0980$ on \texttt{r9a}), subtracting specific mid-depth states ($i=4, 6$) so that $h_+ - h_-$ aligns at $\cos = +0.771$ to $+0.800$ with the forward step direction $h_s - h_{s-1}$.
+
+\subsection{Negative Results and Audited Confounds}
+\label{sec:100m-neg}
+
+Table~\ref{tab:negative} summarizes six architectural or optimization variants that failed or exhibited confounded attribution:
+\begin{enumerate}
+    \item \textbf{Asymmetric effect of naive low-rank MLA (\texttt{r3a} $\to$ \texttt{r6}).} Introducing basic low-rank MLA without wide heads, row weight normalization, or output gating worsened validation NLL by $+0.0846$ nats while simultaneously raising $1{,}400$-token copy from $31.84\%$ to $58.01\%$. Low-rank KV compression acts as an addressing bottleneck that sharpens verbatim retrieval even while starving broad next-token modeling; combining \texttt{Wide-128 + Row-WN + SubNorm + Sigmoid Gate} in \texttt{r7a} recovered NLL while preserving high copy ($67.8\%$ in \texttt{r9a}). Because \texttt{r6} $\to$ \texttt{r7a} changed width, normalization, and gating together, we attribute the recovery to the bundled \texttt{r7a} package rather than a single sub-component.
+    \item \textbf{Failure of spherical \texttt{MuonH} on unpinned latent KV (\texttt{r9a} $\to$ \texttt{r9h}).} Enforcing exact spherical norm constraints (\texttt{True Hyperball MuonH}) degraded NLL by $+0.0305$ nats and collapsed $1{,}400$-token copy from $67.77\%$ to $42.58\%$. Unlike \texttt{Beam 2 Base} \cite{beam2_2026}, which pins residual norms via 4-stream \texttt{mHC}, our unpinned \texttt{TALA-MLA} and gate matrices adaptively grow Frobenius norms up to $7.2\times$ during training to tune effective inverse temperature.
+    \item \textbf{Trunk corruption under un-detached $R=1$ gradients (\texttt{r9d} $\to$ \texttt{r10c}).} Stochastic sampling over $R \in \{1,2,3\}$ without detaching $R=1$ regressed $R=2$ and $R=3$ NLL by $+0.0470$ and $+0.0561$ nats.
+    \item \textbf{Pass-frozen KV cache (\texttt{Delta-MLA}, \texttt{r10c} $\to$ \texttt{r10e}) and \texttt{Canon-QK} (\texttt{r10d}).} Restricting loop passes $r \ge 2$ from appending distinct stage latents improved $R=1$ ($-0.0164$ nats) but eliminated $R=2 \to 3$ Fresh Holdout gain ($\Delta^{2\to 3} = -0.00008$ nats). Adding conv caches inside Q/K (\texttt{r10d}) inflated sequence cache memory by $+46.6\%$ with no significant NLL change ($+0.0018$ nats, CI crossing zero).
+    \item \textbf{Audit of \texttt{RecurloopBridge} (\texttt{r7c}).} Although \texttt{r7c} trailed \texttt{r7a} by $+0.0654$ nats, $+0.0609$ of that loss occurred in intermediate run \texttt{r7b} (\texttt{sym\_compat\_optim=True} + FFN width adjustment); the isolated \texttt{r7b} $\to$ \texttt{r7c} delta is $+0.0045$ nats ($95\%$ CI $[-0.0025, +0.0113]$).
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Negative results and confound audits across controlled 100M experiments.}}
+\label{tab:negative}
+\footnotesize
+\setlength{\tabcolsep}{4.8pt}
+\begin{tabularx}{\textwidth}{l l r X}
+\toprule
+\textbf{Variant} & \textbf{Control Pair} & \textbf{Measured Delta} & \textbf{Conclusion} \\
+\midrule
+Naive Low-Rank MLA & \texttt{r3a} $\to$ \texttt{r6} & $+0.0846$ NLL, $+26.2\text{ pp}$ Copy & Opposite movement of NLL vs.\ copy; resolved by bundled \texttt{r7a} design. \\
+True Hyperball \texttt{MuonH} & \texttt{r9a} $\to$ \texttt{r9h} & $+0.0305$ NLL, $-25.2\text{ pp}$ Copy & Spherical norm pinning harms unpinned latent KV inverse-temperature scaling. \\
+Undetached $R{\in}\{1,2,3\}$ & \texttt{r9d} $\to$ \texttt{r10c} & $+0.0470$ ($R2$) / $+0.0561$ ($R3$) & $R=1$ trunk gradients degrade deep passes; motivates detached $R=1$ exit. \\
+\texttt{Delta-MLA} + Row-FoX & \texttt{r10c} $\to$ \texttt{r10e} & $\Delta^{2\to 3} = -0.0001$ (Fresh) & Freezing KV writes after Pass 1 suppresses multi-pass depth utility. \\
+\texttt{Canon-QK} Conv State & \texttt{r9a} $\to$ \texttt{r10d} & $+46.6\%$ cache, $+0.0018$ NLL & Sequence cache inflation without statistically reliable NLL gain. \\
+\texttt{RecurloopBridge} & \texttt{r7b} $\to$ \texttt{r7c} & $+0.0045\;[-0.0025, +0.0113]$ & Confounded by \texttt{r7b} optimizer split ($+0.0609$); decay explanation withdrawn. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{1.0B-Token Multilingual Evaluation and Decode Crossover}
+\label{sec:1b}
+
+\subsection{Three-Way Pretraining Comparison: Token Efficiency vs.\ Wall-Clock Time}
+\label{sec:1b-train}
+
+We next trained three models on an identical $1.0\text{B}$-token Japanese/English/Code stream ($15{,}259$ steps, \texttt{DH-MinGram-65k}, NVIDIA A100): (1) \textbf{\texttt{Modern 12L}} ($180.9\text{M}$ active parameters, non-looped $4{:}1$ GQA + QK-Norm + SwiGLU + RoPE + Pre-RMSNorm with Fused AdamW), (2) \textbf{\texttt{Jinen-1B v1}} ($141.5\text{M}$ GPU active, shared $2+4\times R+2$ loop with \texttt{TALA-MLA + FoX + 1G Diff-AttnRes}, \emph{without} \texttt{Engram} or \texttt{Bridge}), and (3) \textbf{\texttt{Jinen-1B v2}} ($141.5\text{M}$ GPU active $+ 134.2\text{M}$ host-offloadable \texttt{CausalEngram v2} + \texttt{Bridge} + detached-$R=1$ Glide-WSD). Because \texttt{Modern 12L} uses AdamW + GQA, this experiment measures integrated system behavior rather than a single-factor ablation.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig4_1b_study.pdf}
+    \caption{\textbf{1.0B-token multilingual evaluation, \texttt{CausalEngram} $2\times 2$ frequency anatomy, and batched decode crossover.} \textbf{(a)} Validation holdout BPB vs.\ training tokens: \texttt{Jinen-1B v1} (no Engram/Bridge) already outperforms \texttt{Modern 12L} ($0.9390$ vs.\ $0.9670\text{ BPB}$), while \texttt{Jinen-1B v2} reaches $0.9201\text{ BPB}$ and crosses \texttt{Modern 12L}'s final $1{,}000\text{M}$-token loss at $606.97\text{M}$ tokens ($1.65\times$ token efficiency). \textbf{(b)} Validation BPB vs.\ elapsed A100 training hours, illustrating the $2.04\times$ wall-clock time-to-target ($6.20\text{ h}$ vs.\ $3.04\text{ h}$) due to custom \texttt{FoX} and multi-exit training kernels. \textbf{(c)} Diagnostic 1 ($196{,}608$ Japanese holdout tokens, $R=2$): NLL penalty $\Delta_E$ ($95\%$ bootstrap CI) when zeroing \texttt{Engram}, stratified by input lookup 2-gram $(x_{t-2}, x_{t-1})$ corpus frequency and target unigram $y_t$ rank. \textbf{(d)} RTX 4090 CUDA-Graph decode throughput ($B=32$) across context lengths $T \in [256, 8{,}192]$ with \texttt{Engram} offloaded to pinned host RAM.}
+    \label{fig:1b}
+\end{figure}
+
+As shown in Figure~\ref{fig:1b}a--b and Table~\ref{tab:1b}, \texttt{Jinen-1B v1} (\emph{without} \texttt{Engram} or \texttt{Bridge}) already outperforms \texttt{Modern 12L} across Japanese, English, and Code holdouts ($0.9352$ vs.\ $0.9617\text{ BPB}$ on the $196{,}608$-token Japanese diagnostic split; $0.9390$ vs.\ $0.9670\text{ BPB}$ on full validation). Adding \texttt{CausalEngram v2} and \texttt{Bridge} in \texttt{v2} improves Japanese BPB to $0.9175$ ($R=2$) and $0.9170$ ($R=3$) while cutting peak training VRAM from $54.75\text{ GiB}$ (\texttt{v1}) to $25.45\text{ GiB}$. \texttt{Jinen-1B v2} reaches \texttt{Modern 12L}'s $1{,}000\text{M}$-token loss at $606.97\text{M}$ tokens (\textbf{$1.65\times$ token efficiency}), but trains at $27{,}182\text{ tok/s}$ versus $91{,}201\text{ tok/s}$ for cuDNN dense GQA ($3.36\times$ slower per token), resulting in \textbf{$2.04\times$ elapsed A100 time-to-target} ($6.20\text{ h}$ vs.\ $3.04\text{ h}$).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{1B-token multilingual results and $2\times 2$ leave-one-out interventions on saved \texttt{Jinen-1B v2} weights} ($196{,}608$ target tokens per domain, Diagnostic 1). Parentheses on ablated rows show paired $\Delta\text{NLL} = \mathcal{L}_{\mathrm{ablated}} - \mathcal{L}_{\mathrm{full}}$.}
+\label{tab:1b}
+\scriptsize
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{lrrrrr}
+\toprule
+\textbf{Model / Condition} & \textbf{JA NLL (BPB)} & \textbf{EN NLL (BPB)} & \textbf{Code NLL (BPB)} & \textbf{JA-MQAR $256/1\text{k}$} & \textbf{AD-MQAR $256/1\text{k}$} \\
+\midrule
+\texttt{Modern 12L} ($180.9\text{M}$) & $3.1057$ ($0.9617$) & $3.4823$ ($1.1627$) & $1.4964$ ($0.7781$) & $12.5\% / 8.3\%$ & $88.5\% / 88.5\%$ \\
+\texttt{Jinen-1B v1} ($R=2$, no E/B) & $3.0203$ ($0.9352$) & $3.3666$ ($1.1240$) & $1.3907$ ($0.7232$) & $43.2\% / 30.7\%$ & $89.6\% / 76.0\%$ \\
+\midrule
+\texttt{Jinen-1B v2} ($R=1$, Full) & $3.0853$ ($0.9554$) & $3.4488$ ($1.1515$) & $1.4547$ ($0.7564$) & \textbf{49.5\% / 35.9\%} & \textbf{97.4\% / 93.2\%} \\
+\texttt{Jinen-1B v2} ($R=2$, Full) & $2.9630$ ($0.9175$) & $3.3169$ ($1.1075$) & \textbf{1.3559} (\textbf{0.7051}) & $37.5\% / 29.7\%$ & $95.8\% / 88.0\%$ \\
+\texttt{Jinen-1B v2} ($R=3$, Full) & \textbf{2.9613} (\textbf{0.9170}) & \textbf{3.3150} (\textbf{1.1068}) & $1.3565$ ($0.7054$) & $39.1\% / 28.1\%$ & $95.3\% / 89.1\%$ \\
+\midrule
+\texttt{v2} ($R=2$, \texttt{-Engram}) & $3.3283$ ($+0.3653$) & $3.5997$ ($+0.2828$) & $1.7692$ ($+0.4133$) & $18.2\% / 14.1\%$ & $90.6\% / 79.7\%$ \\
+\texttt{v2} ($R=2$, \texttt{-Bridge}) & $3.0260$ ($+0.0631$) & $3.3993$ ($+0.0824$) & $1.4000$ ($+0.0441$) & $43.2\% / 33.3\%$ & $92.7\% / 89.1\%$ \\
+\texttt{v2} ($R=2$, \texttt{-Engram -Bridge}) & $3.4855$ ($+0.5226$) & $3.7528$ ($+0.4360$) & $1.8461$ ($+0.4902$) & $21.4\% / 10.4\%$ & $87.0\% / 67.2\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{$2\times 2$ Leave-One-Out Attribution of \texttt{CausalEngram} and \texttt{Bridge}}
+\label{sec:1b-2x2}
+
+Zeroing \texttt{Engram} ($\Delta_E$), \texttt{Bridge} ($\Delta_B$), and both ($\Delta_{EB}$) at inference on saved \texttt{Jinen-1B v2} weights (Table~\ref{tab:1b}, Figure~\ref{fig:1b}c) establishes three mechanistic findings:
+\begin{enumerate}
+    \item \textbf{Super-additive NLL interaction:} Across all three domains, joint removal exceeds the sum of marginal removals, yielding positive interaction $I_{EB} = \Delta_{EB} - \Delta_E - \Delta_B = +0.0942$ nats on Japanese ($95\%$ CI $[+0.0903, +0.0982]$), $+0.0708$ on English ($[+0.0665, +0.0751]$), and $+0.0328$ on Code ($[+0.0285, +0.0373]$).
+    \item \textbf{Prefix-memory signature of \texttt{CausalEngram v2}:} On \texttt{holdout\_ja} ($R=2$, total $\Delta_E = +0.36534$ nats), stratifying by corpus frequency of the \emph{input lookup bigram} $(x_{t-2}, x_{t-1})$ yields a strictly monotonic progression: $+0.1682$ nats on unseen bigrams ($0$ training occurrences) $\to +0.3376$ (rare $1$--$10$) $\to +0.3819$ (medium $11$--$1{,}000$) $\to +0.4517$ nats on frequent bigrams ($>1{,}000$, $2.69\times$ unseen). Simultaneously, stratifying by \emph{target unigram} $y_t$ rank shows $2.05\times$ larger per-token reliance on rare targets ($+0.4974$ nats on ranks $8{,}001$--$65{,}536$ vs.\ $+0.2431$ on ranks $1$--$100$; aggregate NLL impact splits $50.5\%$ ranks $1$--$1\text{k}$ vs.\ $49.5\%$ ranks $1\text{k}$--$65\text{k}$ due to Zipfian volume). Thus \texttt{Engram} indexes familiar input prefixes to disambiguate medium- and low-frequency target continuations.
+    \item \textbf{Partial refutation of \texttt{Bridge} as the driver of exact \texttt{MQAR} copy in \texttt{1B v2}:} Zeroing \texttt{Engram} drops \texttt{JA-MQAR} ($d=256 / 1024$) from $37.5\% / 29.7\%$ to $18.2\% / 14.1\%$. By contrast, zeroing \texttt{Bridge} more than doubles \texttt{JA-AD-MQAR} value-token NLL ($0.318 \to 0.752$ at $d=256$) and degrades language-modeling NLL across all domains ($+0.044$ to $+0.082$ nats), but slightly \emph{increases} \texttt{JA-MQAR} exact top-1 accuracy ($37.5\% / 29.7\% \to 43.2\% / 33.3\%$), and $R=1$ (which invokes no \texttt{Bridge}) scores highest ($49.5\% / 35.9\%$). When stem \texttt{Engram} tables already hash multi-token keys, deeper loops trade raw verbatim copy sharpness for broader predictive calibration.
+\end{enumerate}
+
+\subsection{Host-Offloaded Engram Latency vs.\ Long-Context Batched Decode Crossover}
+\label{sec:1b-decode}
+
+Table~\ref{tab:1b-decode} and Figure~\ref{fig:1b}d quantify RTX 4090 CUDA-Graph inference. Because our CUDA-Graph path stages host-summed \texttt{Engram} vectors ($512\text{ B/tok}$ in \texttt{1B}) onto the current stream prior to \texttt{replay()}, CPU offload is not zero-overhead at batch size $1$: single-stream $R=2$ latency moves from $1.180\text{ ms/tok}$ (GPU-resident) to $1.379\text{ ms/tok}$ ($+0.199\text{ ms/tok}$, vs.\ $1.331\text{ ms/tok}$ for \texttt{Modern 12L}) while reducing table GPU VRAM to $0\text{ MiB}$. Once batch size and sequence length increase ($B=32, 64$), HBM KV-cache traffic becomes the bottleneck: host-offloaded \texttt{Jinen-1B} ($R=2$) crosses over \texttt{Modern 12L} between $2\text{k}$ and $4\text{k}$ context and, at $T=8{,}192, B=64$, achieves \textbf{$8{,}056\text{ tok/s}$} ($11{,}373\text{ tok/s}$ at $R=1$) versus \textbf{$4{,}850\text{ tok/s}$} for \texttt{Modern 12L} (\textbf{$+66.1\%$ throughput}) at \textbf{$3.19\times$ lower peak decode VRAM} ($2{,}081\text{ MiB}$ vs.\ $6{,}636\text{ MiB}$).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{RTX 4090 CUDA-Graph decode latency and long-context batched throughput in the 1B study} (BF16).}
+\label{tab:1b-decode}
+\scriptsize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{llrrrrr}
+\toprule
+\textbf{Model} & \textbf{Engram Placement} & \textbf{$B{=}1$ Latency} & \textbf{$B{=}32, 8\text{k}$ (tok/s)} & \textbf{$B{=}32, 8\text{k}$ VRAM} & \textbf{$B{=}64, 8\text{k}$ (tok/s)} & \textbf{$B{=}64, 8\text{k}$ VRAM} \\
+\midrule
+\texttt{Modern 12L} GQA & N/A (Dense $180.9\text{M}$) & $1.331\text{ ms/tok}$ & $4{,}129$ & $3{,}481\text{ MiB}$ & $4{,}850$ & $6{,}636\text{ MiB}$ \\
+\texttt{Jinen-1B} ($R=1$) & CPU Pinned ($0\text{ MiB}$ GPU) & $0.974\text{ ms/tok}$ & $8{,}388$ & $952\text{ MiB}$ & \textbf{11,373} & \textbf{1,588 MiB} \\
+\texttt{Jinen-1B} ($R=2$) & GPU Resident & \textbf{1.180 ms/tok} & --- & --- & --- & --- \\
+\texttt{Jinen-1B} ($R=2$) & CPU Pinned ($0\text{ MiB}$ GPU) & $1.379\text{ ms/tok}$ & $6{,}208$ & $1{,}198\text{ MiB}$ & \textbf{8,056} & \textbf{2,081 MiB} \\
+\texttt{Jinen-1B} ($R=3$) & CPU Pinned ($0\text{ MiB}$ GPU) & $1.785\text{ ms/tok}$ & $4{,}935$ & $1{,}444\text{ MiB}$ & $6{,}382$ & $2{,}573\text{ MiB}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Scaling to 1.97B Parameters (\texttt{Jinen-2B})}
+\label{sec:2b}
+
+\subsection{Model Specifications and Two-Stage $32\text{k}$ Pretraining}
+\label{sec:2b-spec}
+
+\textbf{Jinen-2B-Base} scales the architecture to $D=1280$, $H_q=10, H_{kv}=2, d_h=128$, $(d_b, d_s, d_p) = (320, 96, 64)$, 24 shared SwiGLU routed experts (\texttt{Top-2}, width $1120$) $+ 1$ shared expert across the 4 middle blocks ($1{,}038{,}090{,}240$ expert parameters), and 2-site \texttt{CausalEngram v2} ($699{,}050{,}496$ parameters), totaling $1{,}969{,}654{,}582$ unique parameters ($1{,}270{,}604{,}086$ GPU-resident core; $315.7\text{M}$ active parameters per pass). Pretraining executed on $8\times\text{H100 SXM}$ for a total cost of \textbf{\$339.16}:
+\begin{enumerate}
+    \item \textbf{Stage 1 ($4\text{k}$ Pretraining):} $16{,}231$ optimizer steps at context length $4{,}096$ and RoPE base $\theta = 100{,}000$ on streamed Japanese (\texttt{FineWeb-2-Ja}, Wikipedia-Ja), English (\texttt{FineWeb-Edu}, Wikipedia-En), and Code/Math (\texttt{Swallow-Code/Math-v2}, \texttt{FineMath}, \texttt{OpenWebMath}, \texttt{Tested-Python}, \texttt{OpenMathInstruct-2}) shards, processing $10.64\text{B}$ raw tokens ($8.51\text{B}$ forward positions under early \texttt{TST v2} stride-2 sandwiching).
+    \item \textbf{Stage 2 ($32\text{k}$ Mid-Training):} $+2{,}140$ steps at context length $32{,}768$ ($\mathrm{TST}=1$) and RoPE $\theta = 500{,}000$, adding $+1.12\text{B}$ long-context tokens mixed with $6\%$ structured tool-schema and reasoning traces ($11.76\text{B}$ cumulative raw tokens / $9.63\text{B}$ forward positions).
+\end{enumerate}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/fig5_2b_study.pdf}
+    \caption{\textbf{\texttt{Jinen-2B} ($1.97\text{B}$) working-state scaling, RTX 4090 latency, and post-training emergence of Loop-3 utility.} \textbf{(a)} Exact $32\text{k}$ KV+FoX working-state cache ($112 / 158 / 204\text{ MiB}$ vs.\ $384\text{ MiB}$ matched 12L GQA) and single-stream RTX 4090 CUDA-Graph decode latency across $R \in \{1,2,3\}$ for GPU-resident ($4.12\text{ GiB}$) vs.\ CPU-pinned host-offloaded \texttt{Engram} ($2.81\text{ GiB}$). \textbf{(b)} Diagnostic 2 ($32{,}768$ tokens/split): token-level Loop-3 marginal NLL gain $\Delta^{2\to 3}$ ($95\%$ bootstrap CI) across $R=2$ predictive entropy deciles (\texttt{D1} easiest $\to$ \texttt{D10} hardest), comparing \texttt{Jinen-2B-Base} against post-trained \texttt{Jinen-2B (V5)}. \textbf{(c)} Mean $\Delta^{2\to 3}$ stratified by Loop 2 vs.\ Loop 3 MoE router Top-2 overlap.}
+    \label{fig:2b}
+\end{figure}
+
+\subsection{Marginal Utility of Recurrent Depth: Pretraining Saturation vs.\ Post-Training Differentiation}
+\label{sec:2b-depth}
+
+Evaluating \texttt{Jinen-2B-Base} across $R \in \{1,2,3\}$ within the same weights shows a large second-pass improvement on \texttt{holdout\_ja} ($R=1: 0.93117 \to R=2: 0.83870\text{ BPB}$, $\Delta^{1\to 2} = +0.2904$ nats) followed by near-zero aggregate third-pass change ($R=3: 0.83827\text{ BPB}$; on our $32{,}768$-token diagnostic window, $\Delta^{2\to 3} = -0.00050$ nats, $95\%$ CI $[-0.00203, +0.00096]$, Table~\ref{tab:2b-diag}). Three training-time factors account for this base-model saturation: (i) to limit $8\times\text{H100}$ compute cost, reconstructed PRNG schedules confirm that $R=3$ (\texttt{slot 2}) ran on only $25.60\%$ of Stage-1 steps ($21.9\%$ of raw tokens) while \texttt{slot 0, 1} trained on $100\%$; (ii) $D_{\mathrm{KL}}(\mathrm{sg}(p_3)\|p_2)$ explicitly pulls $R=2$ toward $R=3$; and (iii) saved \texttt{TALA-MLA} stage projections have cosine similarity $0.880$ between Slots 1 and 2 (vs.\ $0.645$ between Slots 0 and 1).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Token-level $R=2 \to R=3$ marginal utility (Diagnostic 2, $N=32{,}768$ tokens/split) and same-GPU RTX 4090 CUDA-Graph decode calibration (Diagnostic 4, $512$-tok prefill $\to 128$-tok greedy decode, $B=1$, BF16).}}
+\label{tab:2b-diag}
+\scriptsize
+\setlength{\tabcolsep}{3.3pt}
+\begin{tabular}{llrrrrrr}
+\toprule
+\textbf{Checkpoint} & \textbf{Split / Mode} & \textbf{$R{=}1$} & \textbf{$R{=}2$} & \textbf{$R{=}3$} & \textbf{$\Delta^{2\to 3}$ Mean (95\% CI)} & \textbf{D10 $\Delta^{2\to 3}$ (95\% CI)} & \textbf{Ovlp 1--2} \\
+\midrule
+\texttt{Jinen-2B-Base} & \texttt{holdout\_ja} NLL & $3.1429$ & $2.8525$ & $2.8530$ & $-0.0005\;[-0.0020, +0.0010]$ & $+0.0002\;[-0.0067, +0.0070]$ & $0.6834$ \\
+\texttt{Jinen-2B-Base} & \texttt{val\_code\_tool} NLL & $1.0604$ & $0.8891$ & $0.8883$ & $+0.0008\;[-0.0005, +0.0021]$ & $+0.0055\;[+0.0005, +0.0094]$ & $0.6883$ \\
+\textbf{Jinen-2B (V5)} & \texttt{holdout\_ja} NLL & $3.1948$ & $2.9063$ & $2.8994$ & $\mathbf{+0.0069}\;[+0.0053, +0.0086]$ & $+0.0071\;[+0.0015, +0.0125]$ & \textbf{0.6080} \\
+\textbf{Jinen-2B (V5)} & \texttt{val\_code\_tool} NLL & $1.1578$ & $1.0027$ & $0.9962$ & $\mathbf{+0.0066}\;[+0.0043, +0.0091]$ & $\mathbf{+0.0189}\;[+0.0126, +0.0232]$ & \textbf{0.5661} \\
+\midrule
+\texttt{Jinen-2B-Base} & 4090 GPU Engram & --- & $365.6\text{ tok/s}$ & --- & \multicolumn{3}{l}{Latency $2.735\text{ ms/tok}$, steady VRAM $4.115\text{ GiB}$ ($158.0\text{ MiB}$ @ $32\text{k}$)} \\
+\texttt{Jinen-2B-Base} & 4090 CPU Offload & --- & $272.3\text{ tok/s}$ & --- & \multicolumn{3}{l}{Latency $3.672\text{ ms/tok}$, steady VRAM $2.812\text{ GiB}$ ($-1.304\text{ GiB}$ saved)} \\
+\textbf{Jinen-2B (V5)} & 4090 GPU Engram & $574.0$ & $363.7\text{ tok/s}$ & $264.7$ & \multicolumn{3}{l}{Latency $1.742 / 2.750 / 3.777\text{ ms/tok}$, steady VRAM $4.08 / 4.12 / 4.15\text{ GiB}$} \\
+\textbf{Jinen-2B (V5)} & 4090 CPU Offload & $391.5$ & $280.8\text{ tok/s}$ & $214.6$ & \multicolumn{3}{l}{Latency $2.554 / 3.561 / 4.660\text{ ms/tok}$, steady VRAM $\mathbf{2.78 / 2.81 / 2.85\text{ GiB}}$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Stratifying $\Delta^{2\to 3}$ by deciles of $R=2$ predictive entropy $H(p_2)$ before and after \texttt{V5} post-training (Figure~\ref{fig:2b}b--c, Table~\ref{tab:2b-diag}) reveals a clear qualitative change:
+\begin{itemize}
+    \item On \textbf{\texttt{Jinen-2B-Base}}, Loop 3 alters logits ($D_{\mathrm{KL}}(p_3\|p_2) = 0.0078$ on Japanese, relative hidden step norm $0.338$), but improved tokens ($49.71\%$) and worsened tokens ($50.28\%$) cancel across all 10 Japanese deciles, with only Decile 10 on \texttt{val\_code\_tool} showing a small positive gain ($+0.0055$ nats).
+    \item On \textbf{\texttt{Jinen-2B (V5)}} (which pays a standard alignment tax on raw pretraining NLL relative to Base), Loop 2--3 MoE router Top-2 overlap decreases from $0.6883 \to 0.5661$ on code/tool and $0.6834 \to 0.6080$ on Japanese. With Pass 3 recruiting more distinct experts from Pass 2, $\Delta^{2\to 3}$ becomes positive across $9/10$ Japanese deciles (peaking at $+0.0133$ nats in D7, overall $+0.0069$ nats) and increases monotonically across high-entropy code/tool deciles (\texttt{D1--D4} $\le +0.0008 \to$ \texttt{D6} $+0.0039 \to$ \texttt{D7} $+0.0098 \to$ \texttt{D8} $+0.0147 \to$ \texttt{D9} $+0.0143 \to$ \textbf{\texttt{D10} $+0.01885$ nats}, $95\%$ CI $[+0.01260, +0.02321]$). As shown in Figure~\ref{fig:2b}c, tokens where Loop 2 and Loop 3 have low router overlap ($<0.50$) gain $3.36\times$ more NLL improvement on Japanese ($+0.00954$ nats) than high-overlap tokens ($>0.75$, $+0.00284$ nats).
+\end{itemize}
+
+Same-GPU calibration on an idle RTX 4090 (Table~\ref{tab:2b-diag}, bottom) confirms that \texttt{V5} post-training introduces zero inference overhead relative to \texttt{Base} ($363.7$ vs.\ $365.6\text{ tok/s}$ at $R=2$ GPU-resident, within $0.5\%$), scaling across $R=1/2/3$ at $574.0 / 363.7 / 264.7\text{ tok/s}$ ($4.08$--$4.15\text{ GiB}$ steady VRAM) or $391.5 / 280.8 / 214.6\text{ tok/s}$ when offloading \texttt{Engram} to host RAM ($2.78$--$2.85\text{ GiB}$ steady VRAM).
+
+\section{Post-Training (\texttt{Jinen-2B V5}) and External Reference Comparison}
+\label{sec:posttrain}
+
+\subsection{Failure Modes Identified Across Post-Training Iterations \texttt{V1}--\texttt{V5}}
+\label{sec:post-failures}
+
+Starting from the immutable OS read-only \texttt{Stage-2} checkpoint, iterations \texttt{V1}--\texttt{V5} exposed three implementation and data hazards specific to recurrent sparse models:
+\begin{enumerate}
+    \item \textbf{Vocabulary depth-control tokens under tied embeddings (\texttt{V1}).} Training the model to emit discrete prefix tokens \texttt{<|thought\_r1..3|>} (\texttt{id=5,6,7}) via output-row policy updates modifies input embedding rows when \texttt{tie\_embeddings=True} and couples depth selection to list-formatted prose templates. Subsequent iterations zeroed and masked IDs \texttt{5,6,7}, delegating dynamic depth routing to external frozen-backbone linear probes (\texttt{RPOGearRouterProbe}; Appendix~\ref{app:sidecar}).
+    \item \textbf{Padding contamination of MoE load-balancing statistics.} In padded SFT or distillation batches with padding ratio $\rho \in [0.22, 0.58]$, unmasked expert-load counts measure $\hat{p}_e = (1-\rho)p_e^{\mathrm{real}} + \rho p_e^{\mathrm{pad}}$, biasing router updates by $\rho(p_e^{\mathrm{pad}} - p_e^{\mathrm{real}})$. Explicit \texttt{input\_ids != pad\_id} router masking and freezing \texttt{bias\_update\_rate = 0.0} during post-training eliminate this drift.
+    \item \textbf{Single-marker long-context anchor overfitting (\texttt{V4} $\to$ \texttt{V5}).} Using 80 synthetic \texttt{PK-XXXXXX} passkey sequences as the sole $8\text{k}$ SFT anchor in \texttt{V4} maintained \texttt{PK} accuracy ($72\%$--$91\%$) while degrading unseen-marker bilingual NIAH from $90/40/60/20\%$ (Base, $4\text{k}/8\text{k}/16\text{k}/32\text{k}$) to $30/10/10/10\%$. Replacing single-marker anchors in \texttt{V5} with 160 twelve-family NIAH/document-QA sequences (UUIDs, Japanese keys, JSON fields, multi-needle QA) plus 80 raw pretraining sequences restored unseen-marker retrieval to $100 / 100 / 80 / 30\%$.
+\end{enumerate}
+
+\subsection{Matched-Depth \texttt{V4} vs.\ \texttt{V5} Results and Statistical Scope}
+\label{sec:post-v5}
+
+\texttt{Jinen-2B V5} replaced procedural slot templates in \texttt{V4} with $58{,}566$ episodes ($15.18\text{M}$ supervised tokens, $\text{ctx}=2{,}048$, $2{,}200$ SFT steps $+ 110$ FTPO steps) curated from 10 open multi-LLM datasets (Appendix~\ref{app:license}), followed by KL-anchored RLVR ($45$ $R=2$ $+ 55$ $R=3$ steps, $1{,}600$ rollouts), balanced $[0.50, 0.50]$ TIES merging, and $160$ steps of $(1,3,3,1)$ Open-MOPD on $1\times\text{H100 NVL}$ ($\$10.06$). Exact and normalized signature decontamination (\texttt{v5\_leak\_guard.py}) verified \texttt{leak\_count = 0} across all $58{,}003$ SFT+FTPO items (excluding $800$ pretrain replay sequences, adding $237$ FTPO targets) and $640$ RLVR tasks against all eight benchmark suites.
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Matched-depth post-training comparison and external SLM accuracy reference} (\texttt{do\_sample=False}). \texttt{BFCL} is our 500-item stratified \texttt{BFCL v3}-derived subset (5 categories $\times 100$, local AST evaluator); \texttt{Unseen NIAH} is bilingual unseen-marker NIAH (RULER-inspired, 5 depths $\times$ 2 languages, 10 trials/length).}
+\label{tab:bench-acc}
+\scriptsize
+\setlength{\tabcolsep}{2.7pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+\textbf{Model (Tokens)} & \textbf{BFCL} & \textbf{IFEval} & \textbf{JA-IF} & \textbf{HumEval} & \textbf{JHumEval} & \textbf{MBPP} & \textbf{Code Avg} & \textbf{Math64} & \textbf{NIAH ($4/8/16/32\text{k}$)} \\
+\midrule
+\texttt{Jinen-2B-Base} ($11.8\text{B}$) & --- & --- & --- & $4.9\%$ & --- & --- & --- & --- & $90 / 40 / 60 / 20\%$ \\
+\texttt{Jinen-2B V4 @ R=2} & $26.6\%$ & $12.8\%$ & $11.6\%$ & $1.2\%$ & $1.2\%$ & $4.3\%$ & $2.2\%$ & $15.6\%$ & $30 / 10 / 10 / 10\%$ \\
+\texttt{Jinen-2B V4 @ R=3} & $26.6\%$ & $14.8\%$ & $12.2\%$ & $1.8\%$ & $1.2\%$ & $4.3\%$ & $2.4\%$ & $18.8\%$ & $30 / 20 / 10 / 10\%$ \\
+\texttt{Jinen-2B V5 SFT+FTPO @ R=2} & $33.2\%$ & $23.1\%$ & $10.5\%$ & $6.7\%$ & $3.7\%$ & $10.9\%$ & $7.1\%$ & --- & $100 / 100 / 80 / 30\%$ \\
+\textbf{Jinen-2B V5 @ R=2} ($11.8\text{B}$) & $35.0\%$ & $24.8\%$ & $11.6\%$ & \textbf{7.9\%} & \textbf{4.9\%} & \textbf{13.2\%} & \textbf{8.7\%} & $1.6\%$ & \textbf{100 / 100 / 80 / 30\%} \\
+\textbf{Jinen-2B V5 @ R=3} ($11.8\text{B}$) & \textbf{36.0\%} & \textbf{25.1\%} & $10.5\%$ & $6.7\%$ & $3.7\%$ & $12.8\%$ & $7.7\%$ & $3.1\%$ & \textbf{100 / 100 / 80 / 30\%} \\
+\midrule
+\texttt{Sarashina2.2-1B} ($10\text{T}+$) & $20.0\%^\dagger$ & $21.6\%$ & $15.7\%$ & $21.3\%$ & $18.9\%$ & $20.6\%$ & $20.3\%$ & --- & $10 / 50 / \text{N/A} / \text{N/A}\%$ \\
+\texttt{Sarashina2.2-3B} ($10\text{T}+$) & $20.0\%^\dagger$ & $33.8\%$ & $19.2\%$ & $48.8\%$ & $42.1\%$ & $37.4\%$ & $42.7\%$ & --- & $100 / 100 / \text{N/A} / \text{N/A}\%$ \\
+\texttt{LFM2.5-1.2B} ($28\text{T}$) & $79.0\%$ & $79.7\%$ & $35.5\%$ & $54.9\%$ & $39.0\%$ & $42.0\%$ & $45.3\%$ & --- & $100 / 90 / 100 / 90\%$ \\
+\bottomrule
+\multicolumn{10}{l}{\scriptsize $^\dagger$\texttt{Sarashina2.2} models have no native tool-calling template ($0\%$ on the 4 function-call categories and $100\%$ on Irrelevance $= 20.0\%$).}
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:bench-acc} supports four bounded conclusions:
+\begin{enumerate}
+    \item \textbf{Multi-teacher SFT+FTPO drives most end-task gains, with clear data-mixture trade-offs.} Moving from \texttt{V4} to \texttt{V5 SFT+FTPO} at $R=2$ accounts for the majority of improvement on \texttt{BFCL} ($26.6\% \to 33.2\%$, reaching $35.0\% / 36.0\%$ in \texttt{V5 Final}; at $R=3$, Simple $51\%$, Multiple $52\%$, Live Simple $22\%$, Live Multiple $14\%$, Irrelevance $41\%$, and $0.0\%$ false tool-call rate on Frozen-64), English \texttt{IFEval} Strict ($12.8\% \to 23.1\% \to 24.8\%$), and Python Code Mean ($2.2\% \to 7.1\% \to 8.7\%$). Because \texttt{V5}'s subsequent RLVR+TIES+MOPD stage bundles multiple operations (and references a shared RLVR checkpoint across tool/CoT streams), the $+1.8\text{ pp}$ \texttt{BFCL} and $+1.6\text{ pp}$ Code Mean gains over \texttt{SFT+FTPO} cannot be attributed to a single post-SFT sub-algorithm. Conversely, compressing explicit CoT arithmetic data to $5.18\%$ of \texttt{V5} reduced \texttt{Math-64} from $18.8\%$ to $3.1\%$, and English-skewed constraint data left \texttt{M-IFEval-Ja} unchanged at $11.6\%$.
+    \item \textbf{End-benchmark $R=2$ vs.\ $R=3$ differences are task-dependent and statistically modest.} Although \texttt{V5} exhibits reliable token-level NLL gains at $R=3$ in high-entropy deciles (\S\ref{sec:2b-depth}), the $+1.0\text{ pp}$ greedy \texttt{BFCL} difference ($175 \to 180 / 500$) has a minimum two-sided exact McNemar $p$-value of $2(1/2)^5 = 0.0625$ (and Frozen-64 $10.9\% \to 14.1\%$ reflects $+3$ newly solved vs.\ $-1$ regressed, $p=0.625$), while $R=2$ outperforms $R=3$ on greedy Python code generation ($8.7\%$ vs.\ $7.7\%$).
+    \item \textbf{$32\text{k}$ retrieval format dependence.} In \texttt{V5}, unseen-marker NIAH reaches $100\%$ at $4\text{k}$--$8\text{k}$ and $80\%$ at $16\text{k}$, but remains $30\%$ ($3/10$, Wilson $95\%$ CI $[11\%, 60\%]$) at $32\text{k}$—contrasting with $91.7\%$ token Top-1 ($6/6$ exact generation) on familiar \texttt{PK} markers at $32\text{k}$. Long-range latent-cache retrieval still exhibits format sensitivity at maximum trained length.
+    \item \textbf{Positioning against $10\text{T}$--$28\text{T}$-token external SLMs.} Table~\ref{tab:bench-sys} separates systems metrics from Table~\ref{tab:bench-acc}. Trained on $1/850$ to $1/2{,}380$ of the pretraining tokens of \texttt{Sarashina2.2-1B/3B} and \texttt{LFM2.5-1.2B}, \texttt{Jinen-2B} matches or exceeds \texttt{Sarashina2.2-1B} on English \texttt{IFEval} ($25.1\%$ vs.\ $21.6\%$) and compact $32\text{k}$ working-state cache ($158.0\text{ MiB}$ vs.\ $384.1\text{ MiB}$ on \texttt{LFM2.5-1.2B} and $672.0\text{ MiB} @ 8\text{k}$ on \texttt{Sarashina2.2-1B}), while trailing substantially on parametric knowledge and coding. Note in Table~\ref{tab:bench-sys} that external models ran under standard Hugging Face \texttt{transformers} execution (whereas \texttt{Jinen-2B} uses its custom CUDA-Graph absorbed-decode session), and that smaller KV cache does not imply smaller $32\text{k}$ full-prefill peak workspace when all $1.97\text{B}$ weights remain GPU-resident without chunked prefill or host offload.
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Systems reference comparison on local RTX 4090} ($512$-token prefill $\to 128$-token greedy decode, $B=1$, BF16). External SLMs evaluated via standard Hugging Face \texttt{transformers} KV caching; \texttt{Jinen-2B} evaluated via \texttt{IncrementalDecodeSession} CUDA Graph.}
+\label{tab:bench-sys}
+\scriptsize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Model} & \textbf{Decode Path / Placement} & \textbf{Max Context} & \textbf{Max-Ctx KV/State Cache} & \textbf{Decode (tok/s)} & \textbf{Steady Decode VRAM} \\
+\midrule
+\textbf{Jinen-2B V5 ($R=1$)} & Custom CUDA Graph, CPU Engram & $32{,}768$ & $112.0\text{ MiB}$ ($@32\text{k}$) & $391.5$ & $2.78\text{ GiB}$ \\
+\textbf{Jinen-2B V5 ($R=2$)} & Custom CUDA Graph, CPU Engram & $32{,}768$ & $158.0\text{ MiB}$ ($@32\text{k}$) & $280.8$ & $2.81\text{ GiB}$ \\
+\textbf{Jinen-2B V5 ($R=2$)} & Custom CUDA Graph, GPU Engram & $32{,}768$ & $158.0\text{ MiB}$ ($@32\text{k}$) & $363.7$ & $4.12\text{ GiB}$ \\
+\textbf{Jinen-2B V5 ($R=3$)} & Custom CUDA Graph, GPU Engram & $32{,}768$ & $204.0\text{ MiB}$ ($@32\text{k}$) & $264.7$ & $4.15\text{ GiB}$ \\
+\midrule
+\texttt{LFM2.5-1.2B-Instruct} & HF \texttt{transformers} (Windows fallback) & $32{,}768$ & $384.1\text{ MiB}$ ($@32\text{k}$) & $45.1$ & $3.46\text{ GiB}$ (peak) \\
+\texttt{Sarashina2.2-1B} & HF \texttt{transformers} GQA & $8{,}192$ & $672.0\text{ MiB}$ ($@8\text{k}$) & $22.8$ & $3.65\text{ GiB}$ (peak) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+
+\paragraph{Limitations.}
+Five methodological and empirical boundaries constrain our conclusions: (1) we did not train a separate $\$339$ non-looped $12\text{L}$ MoE baseline at the $1.97\text{B} / 11.8\text{B}$-token scale, so strict iso-FLOP weight-sharing attribution relies on our $100\text{M}$ study (\S\ref{sec:100m}); (2) $100\text{M}$ pretraining runs use single initialization seeds paired with disjoint block-bootstrap evaluation CIs rather than multi-seed training; (3) in pretraining wall-clock speed, our custom \texttt{FoX} and multi-exit kernels run at $\sim 0.30\times$ the $\text{tok/s}$ of cuDNN dense GQA (\S\ref{sec:1b-train}); (4) end-task accuracy gains from $R=2 \to R=3$ remain modest under greedy decoding despite clear high-entropy NLL gains; and (5) $11.76\text{B}$ pretraining tokens leave closed-book knowledge, multi-step arithmetic (\texttt{Math-64} $3.1\%$), Japanese strict constraint following (\texttt{M-IFEval-Ja} $11.6\%$), and unseen-format $32\text{k}$ NIAH ($30\%$) substantially below multi-trillion-token models.
+
+\paragraph{Conclusion.}
+\texttt{Jinen} shows that recurrent depth, persistent prefix memory, and sequence working-state cache can be varied as largely independent architectural axes. Two-tier query-absorbed \texttt{TALA-MLA} bounds $32\text{k}$ working state to $158.0\text{ MiB}$ at $12$ execution layers ($+46.0\text{ MiB}$ per additional 4-layer pass); signed single-group depth routing (\texttt{1G Diff-AttnRes}) and $O(BD(R-1))$ cross-token transitions preserve long-range copying and local associative recall without sequence-proportional cache growth; and combining loop-tied MoE experts with host-offloadable \texttt{CausalEngram} tables fits an active $32\text{k}$-context $1.97\text{B}$ model inside $2.81\text{ GiB}$ of consumer GPU memory.
+
+\begin{thebibliography}{12}
+\small
+\bibitem{dehghani2019universal} M. Dehghani, S. Gouws, O. Vinyals, J. Uszkoreit, and \L. Kaiser. Universal Transformers. In \emph{ICLR}, 2019.
+\bibitem{giannou2023looped} A. Giannou, S. Rajput, J.-Y. Sohn, K. Lee, J. D. Lee, and D. Papailiopoulos. Looped Transformers as Programmable Computers. In \emph{ICML}, 2023.
+\bibitem{deepseekv2_2024} DeepSeek-AI. DeepSeek-V2: A Strong, Economical, and Efficient Mixture-of-Experts Language Model. \emph{arXiv:2405.04434}, 2024.
+\bibitem{ye2024diff} T. Ye, L. Dong, Y. Xia, Y. Sun, Y. Zhu, G. Huang, and F. Wei. Differential Transformer. \emph{arXiv:2410.05258}, 2024.
+\bibitem{fox2025} Z. Lin, E. Nikishin, X. Owen He, and A. Courville. Forgetting Transformer: Softmax Attention with a Forget Gate. In \emph{ICLR}, 2025.
+\bibitem{saunshi2025looped} N. Saunshi, N. Dikkala, Z. Li, S. Kumar, and S. J. Reddi. Reasoning with Latent Thoughts: On the Power of Looped Transformers. In \emph{ICLR}, 2025.
+\bibitem{kimi2025attnres} Moonshot AI. Attentive Residuals and Depth-Wise Routing in Large Language Models. \emph{Technical Report}, 2025.
+\bibitem{engram2025} DeepSeek-AI. Conditional Memory via Scalable N-Gram Lookup (\texttt{Engram}). \emph{Technical Report}, 2025.
+\bibitem{sarashina2025} SB Intuitions. Sarashina2.2 Technical Model Card. \url{https://huggingface.co/sbintuitions/sarashina2.2-1b}, 2025.
+\bibitem{inkling2026} Thinking Machines Lab. Inkling-2-Mini and Variable-Loop Pretraining Research. \emph{Technical Report}, 2026.
+\bibitem{beam2_2026} Reflection AI. Beam 2 Base Technical Report: Spherical MuonH under Multi-Stream Hyper-Connections. \emph{Technical Report}, 2026.
+\bibitem{mimimo2026} Xiaomi LLM Team. MiMiMo: Cross-Loop Tied Mixture-of-Experts for Compact Recurrent Models. \emph{arXiv:2612.13385}, 2026.
+\bibitem{lfm3_2026} Liquid AI Team. LFM3 Technical Report. \emph{arXiv:2612.00514}, 2026.
+\end{thebibliography}
+
+\newpage
+\appendix
+\section{Tokenizer, Numerical Analysis, Sidecar Studies, and Attribution}
+
+\subsection{\texttt{DH-MinGram-65k} Tokenizer Construction}
+\label{app:tok}
+Standard BPE on Japanese text frequently merges content nouns with grammatical particles (e.g., fusing noun stems with \emph{-dewa} or \emph{-ni}), fragmenting N-gram keys seen by \texttt{CausalEngram}. \texttt{DH-MinGram-65k} first trains $143{,}648$ script-boundary-guarded BPE candidates with mandatory single-digit numeric splitting, then executes 13 rounds of dynamic-programming (DP) minimum-token segmentation pruning to retain exactly $V = 65{,}536$ tokens (\texttt{uint16} shard boundary; special IDs: \texttt{EOS=2, IM\_START=3, IM\_END=4, PAD=9}; legacy IDs \texttt{5,6,7} zeroed). On held-out Japanese prose, fertility is $4.70\text{ UTF-8 B/tok}$ ($4.586\text{ B/tok}$ on our balanced multilingual calibration set) with zero multi-digit number tokens and zero cross-script merges. Validation documents are isolated prior to sharding via process-independent \texttt{blake2b(text) mod 1000 == 0}.
+
+\subsection{Gradient Sign-Flip Under Mixed-Precision Cross-Entropy and \texttt{TST v2} Boundary Rules}
+\label{app:cce}
+Let $z \in \mathbb{R}^V$ denote FP32 logits for ground-truth token $y$, with exact log-partition $\mathrm{LSE}_{\mathrm{FP32}}(z) = \log \sum_{j=1}^V e^{z_j}$ and true probability $p_y = \exp(z_y - \mathrm{LSE}_{\mathrm{FP32}}(z)) \in (0, 1)$. If a memory-saving backward pass recomputes logits in BF16, the target logit acquires rounding error $\delta_y = \mathrm{BF16}(z_y) - z_y$, producing reconstructed probability $\hat{p}_y = p_y e^{\delta_y}$. Whenever $p_y$ is close to $1$ and positive rounding satisfies $\delta_y > -\log p_y$, we obtain $\hat{p}_y > 1$, so the target logit gradient $\partial \mathcal{L}/\partial z_y = \hat{p}_y - 1$ reverses sign from negative (increasing $z_y$) to positive (penalizing the correct token; measured at $-0.0068 \to +0.0490$ on confident tokens at $V=65{,}536$). Computing chunked logits (\texttt{ce\_chunk\_tokens=512}--$1024$) and \texttt{dW} accumulation in FP32 removes this error entirely.
+
+For \texttt{TST v2} stride-2 token bags (\texttt{model.py:3955--3990}), whenever an input pair contains \texttt{<|endoftext|>}, features preceding the last \texttt{EOS} in the bag (including \texttt{CausalEngram} prefix lookups) are zero-masked, and any target position following the first \texttt{EOS} in the target bag is masked to \texttt{-100}.
+
+\subsection{Reversible \texttt{EngramEdit} Overlay and Non-Invasive Sidecar Probes}
+\label{app:sidecar}
+Because \texttt{CausalEngram v2} isolates N-gram memory from the $1.271\text{B}$ GPU core, we tested a reversible sparse overlay editor (\texttt{engram\_edit.py}) that optimizes frequency-regularized row deltas with closed-form ridge projection while keeping all backbone weights frozen. On a 40-specification synthetic benchmark (80 paraphrase prompts, editing $6{,}808$ rows $= 0.249\%$ of table capacity in \texttt{V3.1}), keyword-inclusion paraphrase recall reached $91.25\%$ with $+0.00002$ Japanese BPB drift while active ($0.00000$ after instant overlay detachment), though OOD MCP tool accuracy shifted from $12.5\%$ to $6.25\%$, showing that hash-sharing collateral interference is not yet zero. Separately, frozen-state linear probing for tool-call applicability (\texttt{TLensApplicabilityProbe} on $A$-space) achieved $0.9455$ OOD AUROC ($N=16$ tasks in \texttt{V2}; $0.8000$--$0.9091$ across \texttt{V1}--\texttt{V3.1}), whereas adaptive loop-depth selection is handled by a distinct frozen-backbone router (\texttt{RPOGearRouterProbe}).
+
+\subsection{Upstream Dataset Attribution and Licensing}
+\label{app:license}
+Release artifacts are separated into three licensing tiers: (1) source code and Triton kernels (\url{https://github.com/tsuzakiii/jinen}) under the \textbf{Apache License 2.0}; (2) \texttt{Jinen-2B-Base} weights (\url{https://huggingface.co/tsuza/Jinen-2B-Base}) pretrained on \texttt{FineWeb-2}, \texttt{FineWeb-Edu}, Wikimedia Wikipedia, \texttt{FineMath}, \texttt{OpenWebMath}, \texttt{Swallow-Code/Math-v2}, and \texttt{nvidia/OpenMathInstruct-2}, distributed under \textbf{Llama 3.1 Community License} attribution; and (3) \texttt{Jinen-2B} V5 weights (\url{https://huggingface.co/tsuza/Jinen-2B}) distributed under mixed upstream research attribution across the ten datasets below:
+
+\begin{center}
+\scriptsize
+\begin{tabularx}{\textwidth}{X l l}
+\toprule
+\textbf{Upstream V5 Post-Training Dataset} & \textbf{Role} & \textbf{Upstream License / Terms} \\
+\midrule
+\texttt{tokyotech-llm/swallow-magpie-ultra-v0.1} & Japanese chat \& reasoning & Llama 3.1 Community \\
+\texttt{Aratako/Synthetic-JP-Preference-Dataset-Qwen2.5\_72B-191k} & Japanese instruction (\texttt{chosen}) & Qwen2.5-72B terms \\
+\texttt{Aratako/Japanese-Creative-Writing-39.6k} & Japanese narrative prose & MIT \\
+\texttt{lightblue/tagengo-gpt4} & Multilingual / Japanese chat & Apache-2.0 \\
+\texttt{llm-jp/llm-jp-4.1-thinking-sft-data} & Japanese IF \& agentic (\texttt{<think>} stripped) & LLM-jp research terms \\
+\texttt{allenai/tulu-3-sft-personas-instruction-following} & English format constraints & ODC-By \\
+\texttt{Team-ACE/ToolACE} & Multi-tool \& irrelevance calling & Apache-2.0 \\
+\texttt{argilla/apigen-function-calling} & Verified function-call schemas & CC-BY-4.0 \\
+\texttt{OpenCoder-LLM/opc-sft-stage2} & Python coding supervision & MIT \\
+\texttt{Aratako/Synthetic-JP-EN-Coding-Dataset-801k} & Bilingual Python coding & Apache-2.0 \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\end{document}

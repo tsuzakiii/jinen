@@ -1,0 +1,90 @@
+\documentclass[tikz,border=6pt]{standalone}
+\usepackage{newtxtext,newtxmath}
+\usepackage{amsmath}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+\definecolor{navy}{HTML}{1F4E78}
+\definecolor{navylight}{HTML}{EAF1F8}
+\definecolor{teal}{HTML}{1B7864}
+\definecolor{teallight}{HTML}{E8F5F1}
+\definecolor{rust}{HTML}{B84A27}
+\definecolor{rustlight}{HTML}{FDF0EC}
+\definecolor{slate}{HTML}{4A5568}
+\definecolor{slatelight}{HTML}{F3F5F7}
+\definecolor{bordergray}{HTML}{8A94A0}
+
+\begin{document}
+\begin{tikzpicture}[
+    font=\small,
+    >=Latex,
+    box/.style={draw=slate, line width=0.6pt, rounded corners=2pt, fill=white, minimum height=0.55cm, inner xsep=5pt, align=center, font=\scriptsize},
+    cbox/.style={draw=teal, line width=0.7pt, rounded corners=2pt, fill=teallight, minimum height=0.55cm, inner xsep=5pt, align=center, font=\scriptsize},
+    rbox/.style={draw=rust, line width=0.7pt, rounded corners=2pt, fill=rustlight, minimum height=0.55cm, inner xsep=5pt, align=center, font=\scriptsize},
+    nbox/.style={draw=navy, line width=0.7pt, rounded corners=2pt, fill=navylight, minimum height=0.55cm, inner xsep=5pt, align=center, font=\scriptsize},
+    wire/.style={->, line width=0.65pt, color=slate},
+]
+
+% ============================================================================
+% LEFT TOP: NAIVE LOOPED GQA (x = 0 .. 10.6)
+% ============================================================================
+\node[font=\bfseries\small, anchor=west] at (0, 5.30) {(a) Naive Multi-Pass KV Decoding ($O(R \cdot T)$ HBM Reads)};
+\draw[rounded corners=3pt, draw=bordergray, line width=0.55pt, fill=slatelight!45] (0, 3.00) rectangle (10.6, 5.00);
+
+\node[rbox, minimum width=2.9cm] (naive_kv) at (1.75, 4.00) {Per-Pass Full KV Cache\\$K_{1:T}^{(\ell,r)}, V_{1:T}^{(\ell,r)}$\\{\tiny $12{,}288\text{ B/tok} = 384\text{ MiB} @ 32\text{k}$}};
+\node[box, minimum width=2.4cm] (naive_q) at (5.55, 4.48) {Query $q_{T,h} \in \mathbb{R}^{128}$};
+\node[box, minimum width=2.6cm] (naive_att) at (5.55, 3.52) {Full $d_h$ Dot Product\\$\mathrm{softmax}(q_{T,h}^\top K_{1:T})$};
+\node[box, minimum width=2.2cm] (naive_o) at (9.05, 4.00) {Output $o_{T,h}$\\{\tiny $+128\text{ MiB/loop}$}};
+
+\draw[wire, color=rust] (naive_kv.east) -- (naive_att.west);
+\draw[wire] (naive_q) -- (naive_att);
+\draw[wire] (naive_att.east) -- (naive_o.west);
+
+% ============================================================================
+% LEFT BOTTOM: TALA-MLA ABSORBED DECODE (x = 0 .. 10.6)
+% ============================================================================
+\node[font=\bfseries\small, anchor=west] at (0, 2.52) {(b) \texttt{TALA-MLA} Query-Absorbed Decoding ($0$ Decompression FLOPs)};
+\draw[rounded corners=3pt, draw=navy, line width=0.65pt, fill=navylight!35] (0, -0.85) rectangle (10.6, 2.22);
+
+\node[nbox, minimum width=2.0cm] (qt) at (1.25, 1.50) {Current Query\\$q_{T,h}^{\mathrm{nope}} \in \mathbb{R}^{64}$};
+\node[nbox, minimum width=3.1cm] (absorb) at (4.45, 1.50) {$O(1)$ Matrix Absorption\\$\hat{q}_T^{\mathrm{base}} = (U^K_{\mathrm{base},\ell,h})^\top q_{T,h}^{\mathrm{nope}}$\\$\hat{q}_T^{\mathrm{stage}} = (U^K_{\mathrm{stage},\ell,h})^\top q_{T,h}^{\mathrm{nope}}$};
+
+\node[cbox, minimum width=2.4cm] (c1) at (1.45, -0.10) {Shared Anchor $c_{1:T}^{\mathrm{base}}$\\{\tiny $640\text{ B/tok}$ (1$\times$ total)}};
+\node[cbox, minimum width=2.8cm] (c2) at (4.60, -0.10) {Pass Latent $(s_{1:T}^{(\ell,r)}, k_{1:T}^{\mathrm{pe}})$\\{\tiny $+368\text{ B/tok/pass}$ (+FoX)}};
+
+\node[box, draw=navy, minimum width=3.45cm] (score) at (8.55, 1.38) {Direct Latent Scoring\\$\langle\hat{q}_T^{\mathrm{base}}, c_j^{\mathrm{base}}\rangle + \langle\hat{q}_T^{\mathrm{stage}}, s_j^{(\ell,r)}\rangle$\\$+ \langle q_T^{\mathrm{pe}}, k_j^{\mathrm{pe}}\rangle + f_T - f_j$};
+\node[box, draw=teal, minimum width=3.45cm] (vrec) at (8.55, -0.10) {Single Step Up-Projection\\$o_{T,h} = U^V_{\mathrm{base}}\bar{c}_h + U^V_{\mathrm{stage}}\bar{s}_h$};
+
+\draw[wire] (qt) -- (absorb);
+\draw[wire] (absorb.east) -- (score.west |- absorb.east);
+\draw[-, line width=0.65pt, color=teal] (c1.north) -- (1.45, 0.72) -- (6.35, 0.72);
+\draw[-, line width=0.65pt, color=teal] (c2.north) -- (4.60, 0.72);
+\draw[wire, color=teal] (6.35, 0.72) |- (score.west |- 0, 1.05);
+\draw[wire] (score) -- (vrec);
+
+
+% ============================================================================
+% RIGHT PANEL: CROSS-TOKEN BRIDGE LATTICE (x = 11.2 .. 18.2)
+% ============================================================================
+\node[font=\bfseries\small, anchor=west] at (11.2, 5.30) {(c) Cross-Token Bridge Lattice ($O(BD(R-1))$ State)};
+\draw[rounded corners=3pt, draw=bordergray, line width=0.55pt, fill=slatelight!45] (11.2, -0.85) rectangle (18.4, 5.00);
+
+\node[font=\scriptsize\bfseries, color=slate] at (12.95, 4.58) {Token $t-1$};
+\node[font=\scriptsize\bfseries, color=slate] at (16.55, 4.58) {Token $t$};
+
+\foreach \r/\yy/\rlbl in {1/3.65/Pass $r{=}1$, 2/2.00/Pass $r{=}2$, 3/0.35/Pass $r{=}3$} {
+    \node[nbox, minimum width=2.2cm, minimum height=0.72cm] (p\r_prev) at (12.95, \yy) {\rlbl\\Core $u_{t-1}^{(\r)}$};
+    \node[nbox, minimum width=2.2cm, minimum height=0.72cm] (p\r_cur) at (16.55, \yy) {\rlbl\\Core $u_{t}^{(\r)}$};
+}
+
+\draw[wire] (p1_prev) -- (p2_prev);
+\draw[wire] (p2_prev) -- (p3_prev);
+\draw[wire] (p1_cur) -- (p2_cur);
+\draw[wire] (p2_cur) -- (p3_cur);
+
+\draw[->, line width=0.9pt, color=rust] (p1_prev.south east) -- node[midway, fill=rustlight, draw=rust, rounded corners=1.5pt, inner sep=1.8pt, font=\tiny\bfseries] {$\mathbb{I}[x_t\neq\mathrm{EOS}]\,\phi_1$} (p2_cur.north west);
+\draw[->, line width=0.9pt, color=rust] (p2_prev.south east) -- node[midway, fill=rustlight, draw=rust, rounded corners=1.5pt, inner sep=1.8pt, font=\tiny\bfseries] {$\mathbb{I}[x_t\neq\mathrm{EOS}]\,\phi_2$} (p3_cur.north west);
+
+\node[font=\scriptsize, align=center, color=slate] at (14.80, -0.42) {Only last token's $u_{t-1}^{(1..R-1)}$ is buffered ($0\text{ B/tok}$ growth with $T$).};
+
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,217 @@
+\documentclass[tikz,border=6pt]{standalone}
+\usepackage{newtxtext,newtxmath}
+\usepackage{amsmath}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+\definecolor{navy}{HTML}{1F4E78}
+\definecolor{navylight}{HTML}{EAF1F8}
+\definecolor{teal}{HTML}{1B7864}
+\definecolor{teallight}{HTML}{E8F5F1}
+\definecolor{rust}{HTML}{B84A27}
+\definecolor{rustlight}{HTML}{FDF0EC}
+\definecolor{ochre}{HTML}{8C6511}
+\definecolor{ochrelight}{HTML}{FCF6E8}
+\definecolor{slate}{HTML}{4A5568}
+\definecolor{slatelight}{HTML}{F3F5F7}
+\definecolor{bordergray}{HTML}{8A94A0}
+
+\begin{document}
+\begin{tikzpicture}[
+    font=\small,
+    >=Latex,
+    op/.style={draw=slate, line width=0.6pt, rounded corners=2pt, fill=white, minimum height=0.52cm, inner xsep=4.5pt, align=center, font=\footnotesize},
+    norm/.style={draw=bordergray, line width=0.55pt, rounded corners=1.5pt, fill=slatelight, minimum height=0.44cm, inner xsep=4pt, align=center, font=\scriptsize},
+    cache/.style={draw=teal, line width=0.7pt, rounded corners=2pt, fill=teallight, minimum height=0.52cm, inner xsep=4.5pt, align=center, font=\scriptsize},
+    mem/.style={draw=ochre, line width=0.7pt, rounded corners=2pt, fill=ochrelight, minimum height=0.54cm, inner xsep=4.5pt, align=center, font=\scriptsize},
+    circ/.style={draw=slate, line width=0.6pt, circle, fill=white, inner sep=1pt, minimum size=0.40cm, font=\scriptsize},
+    wire/.style={->, line width=0.65pt, color=slate},
+    cachewire/.style={->, line width=0.65pt, color=teal},
+    loopwire/.style={->, line width=0.8pt, color=rust},
+]
+
+% ============================================================================
+% COLUMN 1 (LEFT): MACRO BACKBONE
+% ============================================================================
+\node[font=\bfseries\small, anchor=west] at (-1.9, 10.75) {(a) Macro Recurrent Backbone};
+
+\node[op, minimum width=2.85cm] (tok) at (0.3, 0.2) {Input Tokens $x_{1:T}$};
+\node[op, fill=navylight, draw=navy, minimum width=2.85cm] (emb) at (0.3, 1.05) {Tied Embedding $E \in \mathbb{R}^{V \times D}$};
+
+\node[cache, minimum width=2.1cm] (cbase_macro) at (3.35, 1.65) {Tier-1 Anchor\\$c_t^{\mathrm{base}} \in \mathbb{R}^{d_b}$\\[-1pt]{\tiny (cached once/tok)}};
+
+\node[op, fill=navylight, draw=navy, minimum width=2.85cm, minimum height=0.95cm] (prelude) at (0.3, 2.55) {\textbf{Prelude} (\texttt{Begin}, $2\text{L}$)\\[-1pt]{\scriptsize TALA-MLA + Dense SwiGLU}};
+\node[mem, minimum width=2.1cm] (engram_macro) at (3.35, 2.85) {\texttt{CausalEngram v2}\\2/3-gram Table\\[-1pt]{\tiny (Host RAM / GPU)}};
+
+\node[op, fill=rustlight, draw=rust, line width=0.85pt, minimum width=2.85cm, minimum height=1.55cm] (core) at (0.3, 4.75) {\textbf{Looped MoE Core}\\($L_{\mathrm{mid}}=4$ blocks $\times R$)\\[-1pt]{\scriptsize Diff-AttnRes + TALA-MLA}\\[-2pt]{\scriptsize + Loop-Tied 24-Exp.\ MoE}};
+
+\node[op, draw=rust, fill=white, minimum width=2.1cm, font=\scriptsize] (bridge_macro) at (3.35, 4.75) {\textbf{Cross-Token Bridge}\\$u_{t-1}^{(r-1)} \to h_{t,\mathrm{entry}}^{(r)}$\\[-1pt]{\tiny State $O(BD(R-1))$}};
+
+\node[op, draw=bordergray, dashed, fill=slatelight, minimum width=2.1cm, font=\scriptsize] (det_r1) at (3.35, 6.28) {Detached $R{=}1$ Exit\\$\mathrm{sg}(\mathcal{H}_{s(R=1)})$};
+
+\node[op, fill=navylight, draw=navy, minimum width=2.85cm, minimum height=0.90cm] (coda) at (0.3, 7.28) {\textbf{Coda} (\texttt{End}, $2\text{L}$)\\[-1pt]{\scriptsize TALA-MLA + Dense SwiGLU}};
+\node[norm, minimum width=2.85cm] (fnorm) at (0.3, 8.38) {Final RMSNorm};
+\node[op, fill=navylight, draw=navy, minimum width=2.85cm] (head) at (0.3, 9.18) {Tied Linear $E^\top$ ($V{=}65{,}536$)};
+\node[op, minimum width=2.85cm] (out) at (0.3, 9.98) {Output Logits $z_t^{(R)}$};
+
+% Cumulative State Bank Rail on far left
+\draw[line width=0.9pt, color=navy] (-1.55, 1.55) -- (-1.55, 7.88);
+\node[rotate=90, font=\scriptsize\color{navy}, fill=white, inner sep=1.5pt] at (-1.82, 4.7) {Cumulative Depth Bank $\mathcal{H}_s = [h_0,\dots,h_s]$};
+\foreach \yy in {1.55, 2.55, 4.75, 7.28, 7.88} {
+    \fill[navy] (-1.55, \yy) circle (1.4pt);
+}
+\draw[wire, color=navy] (0.3, 1.55) -- (-1.55, 1.55);
+\draw[wire, color=navy] (-1.55, 2.55) -- (prelude.west);
+\draw[wire, color=navy] (-1.55, 4.75) -- (core.west);
+\draw[wire, color=navy] (-1.55, 7.28) -- (coda.west);
+\draw[wire, color=navy] (-1.55, 7.88) -- (0.3, 7.88);
+
+\draw[wire] (tok) -- (emb);
+\draw[wire] (emb) -- (prelude);
+\draw[wire] (0.3, 1.65) -- (cbase_macro.west);
+\draw[wire, dashed, color=ochre] (engram_macro.west) -- (prelude.east |- engram_macro.west);
+\draw[wire] (prelude) -- (core);
+\draw[wire, color=rust] (bridge_macro.west) -- (core.east);
+\draw[wire] (core) -- (coda);
+\draw[wire, dashed] (0.3, 6.28) -- (det_r1.west);
+\draw[wire, dashed] (det_r1.north) |- (coda.east);
+\draw[wire] (coda) -- (fnorm);
+\draw[wire] (fnorm) -- (head);
+\draw[wire] (head) -- (out);
+
+\draw[loopwire] (1.15, 5.53) .. controls (1.92, 6.02) and (1.92, 3.48) .. (1.15, 3.97);
+\node[font=\scriptsize\bfseries\color{rust}, anchor=west] at (1.72, 5.65) {$\times R \in \{1,2,3\}$};
+
+
+% ============================================================================
+% COLUMN 2 (CENTER): TWO-TIER TALA-MLA + ASYMDIFF + FOX
+% ============================================================================
+\node[font=\bfseries\small, anchor=west] at (5.05, 10.75) {(b) Two-Tier \texttt{TALA-MLA} + \texttt{AsymDiff} + \texttt{FoX} Block};
+
+\begin{scope}[shift={(5.15, 0)}]
+    \draw[rounded corners=3pt, draw=bordergray, line width=0.6pt, fill=slatelight!45] (-0.15, 1.35) rectangle (7.95, 10.28);
+
+    \node[op, minimum width=2.8cm] (hin) at (2.85, 1.80) {Signed Readout $\tilde{h}_{t,s} \in \mathbb{R}^D$};
+    \node[norm, minimum width=2.8cm] (canon) at (2.85, 2.55) {RMSNorm + Causal Conv1D ($k{=}3$)};
+
+    % Three well-spaced parallel branches
+    \node[op, minimum width=1.85cm, font=\scriptsize] (wq) at (1.05, 3.55) {$W_q$ Query\\$(q^{\mathrm{nope}}, q^{\mathrm{pe}})$};
+    \node[op, minimum width=1.95cm, font=\scriptsize] (ws) at (3.55, 3.55) {Slot $W_{s,(\ell,r)}$\\$+ W_{\mathrm{kpe},\ell}$};
+    \node[op, minimum width=1.60cm, font=\scriptsize] (wg) at (6.75, 3.55) {Gates\\$W_f, W_\lambda, W_g$};
+
+    % Query absorption, Tier 2 cache, Tier 1 anchor (zero horizontal overlap)
+    \node[op, fill=navylight, draw=navy, minimum width=2.05cm, font=\scriptsize] (qabs) at (1.05, 4.88) {Query Absorption\\$(U^K_{\mathrm{base},\ell})^\top q^{\mathrm{nope}}$\\$(U^K_{\mathrm{stage},\ell})^\top q^{\mathrm{nope}}$};
+    \node[cache, minimum width=2.15cm] (tier2) at (3.55, 4.88) {Tier-2 Pass Cache\\$s_{t,\ell}^{(r)} \in \mathbb{R}^{96}$ (Norm)\\$k_{t,\ell}^{\mathrm{pe},(r)} \in \mathbb{R}^{64}$ (RoPE)};
+    \node[cache, minimum width=1.75cm] (tier1) at (5.80, 4.88) {Tier-1 Anchor\\$c_{1:t}^{\mathrm{base}} \in \mathbb{R}^{320}$\\{\tiny (shared all $\ell,r$)}};
+
+    % Latent Attention + FoX
+    \node[op, fill=white, draw=navy, line width=0.75pt, minimum width=5.6cm, font=\scriptsize] (attn) at (3.05, 6.32) {Latent Attention + \texttt{FoX} Decay ($f_t - f_j$, EOS ${=}-80$)\\$\langle \hat{q}^{\mathrm{base}}, c_j^{\mathrm{base}}\rangle + \langle \hat{q}^{\mathrm{stage}}, s_{j,\ell}^{(r)}\rangle + \langle q^{\mathrm{pe}}, k_{j,\ell}^{\mathrm{pe},(r)}\rangle$};
+
+    % AsymDiff + SubNorm
+    \node[op, fill=rustlight, draw=rust, minimum width=4.2cm, font=\scriptsize] (asym) at (2.85, 7.50) {\texttt{AsymDiff} ($A_{\mathrm{sig}} - \lambda_{\ell,h} A_{\mathrm{noise}}$) $\to$ Head SubNorm};
+
+    % Value reconstruction + Sigmoid output gate
+    \node[op, minimum width=3.2cm, font=\scriptsize] (uv) at (2.85, 8.38) {Value Up-Proj $U^V_{\mathrm{base},\ell}\bar{c} + U^V_{\mathrm{stage},\ell}\bar{s}$};
+    \node[circ] (sig) at (7.35, 8.05) {$\sigma$};
+    \node[circ] (mul) at (2.85, 9.08) {$\odot$};
+    \node[op, minimum width=3.4cm, font=\scriptsize] (wo) at (2.85, 9.80) {Output Linear $W_o \to$ Append $h_{s+1}$ to $\mathcal{H}$};
+
+    % Clean non-crossing wires inside (b)
+    \draw[wire] (hin) -- (canon);
+    \draw[wire] (canon.north) -- ++(0,0.20) -| (wq.south);
+    \draw[wire] (canon.north) -- ++(0,0.20) -| (ws.south);
+    \draw[wire] (canon.north) -- ++(0,0.20) -| (wg.south);
+    \draw[wire] (wq) -- (qabs);
+    \draw[cachewire] (ws) -- (tier2);
+    \draw[wire] (qabs.north) -- (qabs.north |- attn.south);
+    \draw[cachewire] (tier2.north) -- (tier2.north |- attn.south);
+    \draw[cachewire] (tier1.north) -- (tier1.north |- attn.south);
+    % Route gate wires along far-right channel x = 7.35 (clear of Tier-1 Anchor)
+    \draw[-, line width=0.65pt, color=slate] (wg.north) -- (6.75, 4.15) -| (7.35, 6.32);
+    \draw[wire] (7.35, 6.32) -- (attn.east);
+    \draw[wire] (7.35, 6.32) |- (asym.east);
+    \draw[wire] (7.35, 6.32) -- (sig.south);
+    \draw[wire] (attn.north) -- (asym.south |- attn.north) -- (asym.south);
+    \draw[wire] (asym) -- (uv);
+    \draw[wire] (uv) -- (mul);
+    \draw[wire] (sig.north) |- (mul.east);
+    \draw[wire] (mul) -- (wo);
+\end{scope}
+
+
+% ============================================================================
+% COLUMN 3 (RIGHT): 1G DIFF-ATTNRES + LOOP-TIED MOE
+% ============================================================================
+\node[font=\bfseries\small, anchor=west] at (13.65, 10.75) {(c) Signed Depth Routing \& Tied MoE};
+
+\begin{scope}[shift={(13.7, 5.98)}]
+    \draw[rounded corners=3pt, draw=bordergray, line width=0.6pt, fill=slatelight!45] (-0.05, 0.0) rectangle (5.40, 4.30);
+    \node[font=\scriptsize\bfseries\color{navy}, anchor=west] at (0.1, 4.02) {\texttt{1G Diff-AttnRes} ($\sum_i w_{s,i}=1,\; \|w_s\|_1 < 3$)};
+
+    \node[norm, minimum width=3.5cm] (hbank) at (2.68, 0.48) {RMSNorm($[h_0, h_1, \dots, h_s]$)};
+    \node[op, minimum width=2.0cm, font=\scriptsize] (apos) at (1.38, 1.45) {$\alpha_s^+ = \mathrm{softmax}(q_s^+)$\\$h_+ = \sum_i \alpha_{s,i}^+ h_i$};
+    \node[op, minimum width=2.0cm, font=\scriptsize] (aneg) at (3.98, 1.45) {$\alpha_s^- = \mathrm{softmax}(q_s^-)$\\$h_- = \sum_i \alpha_{s,i}^- h_i$};
+    \node[op, fill=rustlight, draw=rust, minimum width=4.45cm, font=\scriptsize] (affine) at (2.68, 2.70) {Signed Affine Extrapolation\\$\tilde{h}_s = \dfrac{h_+ - \lambda_s h_-}{1 - \lambda_s},\quad \lambda_s \in (0, 0.5)$};
+    \node[font=\scriptsize, color=slate] (hout) at (2.68, 3.58) {$O(D)$-equivariant $(w_s^\top \otimes I_D)\mathcal{H}_s$};
+
+    \draw[wire] (hbank.north) -- ++(0,0.15) -| (apos.south);
+    \draw[wire] (hbank.north) -- ++(0,0.15) -| (aneg.south);
+    \draw[wire] (apos.north) -- (apos.north |- affine.south);
+    \draw[wire] (aneg.north) -- (aneg.north |- affine.south);
+    \draw[wire] (affine.north) -- (hout.south);
+\end{scope}
+
+\begin{scope}[shift={(13.7, 1.35)}]
+    \draw[rounded corners=3pt, draw=bordergray, line width=0.6pt, fill=slatelight!45] (-0.05, 0.0) rectangle (5.40, 4.30);
+    \node[font=\scriptsize\bfseries\color{ochre}, anchor=west] at (0.1, 4.02) {Loop-Tied MoE ($1.038\text{B}$ shared across $R$)};
+
+    \node[norm, minimum width=3.4cm] (min) at (2.68, 0.48) {RMSNorm($\tilde{h}_{t,s}$)};
+    \node[op, draw=rust, fill=rustlight, minimum width=2.25cm, font=\scriptsize] (router) at (1.45, 1.42) {Untied Slot Router\\$W_{\mathrm{router}}^{(\ell,r)}$ (\texttt{Top-2})};
+    \node[mem, minimum width=2.35cm] (routed) at (1.45, 2.62) {24 Shared Experts\\SwiGLU ($1120\text{d}$)\\{\tiny tied across passes $r$}};
+    \node[mem, fill=navylight, draw=navy, minimum width=1.95cm] (shared) at (4.10, 2.05) {1 Shared\\SwiGLU Expert\\{\tiny (always active)}};
+    \node[circ] (madd) at (2.68, 3.54) {$+$};
+
+    \draw[wire] (min.north) -- ++(0,0.15) -| (router.south);
+    \draw[wire] (min.north) -- ++(0,0.15) -| (shared.south);
+    \draw[wire] (router) -- (routed);
+    \draw[wire] (routed.north) |- (madd.west);
+    \draw[wire] (shared.north) |- (madd.east);
+\end{scope}
+
+
+% ============================================================================
+% BOTTOM STRIP: UNROLLED EXECUTION SCHEDULE
+% ============================================================================
+\begin{scope}[shift={(-1.85, -1.35)}]
+    \node[font=\scriptsize\bfseries, anchor=west] at (0, 0.78) {Unrolled Execution Sequence ($L_{\mathrm{exec}} = 2 + 4R + 2$; shown for $R=3$):};
+    \def\bw{0.96}
+    \foreach \i/\lbl in {0/B_0^{\,+E}, 1/B_1^{\,+E}} {
+        \draw[rounded corners=1.5pt, fill=navylight, draw=navy, line width=0.6pt] (\i*1.06, 0) rectangle ++(\bw, 0.50);
+        \node[font=\scriptsize] at (\i*1.06 + 0.48, 0.25) {$\lbl$};
+    }
+    \foreach \i/\m in {0/0, 1/1, 2/2, 3/3} {
+        \pgfmathsetmacro{\xx}{2.38 + \i*1.03}
+        \draw[rounded corners=1.5pt, fill=rustlight, draw=rust, line width=0.6pt] (\xx, 0) rectangle ++(0.94, 0.50);
+        \node[font=\scriptsize] at (\xx + 0.47, 0.25) {$M_{\m}^{(1)}$};
+    }
+    \node[font=\tiny\bfseries\color{rust}] at (6.68, 0.25) {+Br};
+    \foreach \i/\m in {0/0, 1/1, 2/2, 3/3} {
+        \pgfmathsetmacro{\xx}{6.96 + \i*1.03}
+        \draw[rounded corners=1.5pt, fill=rustlight, draw=rust, line width=0.6pt] (\xx, 0) rectangle ++(0.94, 0.50);
+        \node[font=\scriptsize] at (\xx + 0.47, 0.25) {$M_{\m}^{(2)}$};
+    }
+    \node[font=\tiny\bfseries\color{rust}] at (11.26, 0.25) {+Br};
+    \foreach \i/\m in {0/0, 1/1, 2/2, 3/3} {
+        \pgfmathsetmacro{\xx}{11.54 + \i*1.03}
+        \draw[rounded corners=1.5pt, fill=rustlight, draw=rust, line width=0.6pt] (\xx, 0) rectangle ++(0.94, 0.50);
+        \node[font=\scriptsize] at (\xx + 0.47, 0.25) {$M_{\m}^{(3)}$};
+    }
+    \foreach \i/\lbl in {0/E_0, 1/E_1} {
+        \pgfmathsetmacro{\xx}{15.90 + \i*1.06}
+        \draw[rounded corners=1.5pt, fill=teallight, draw=teal, line width=0.6pt] (\xx, 0) rectangle ++(\bw, 0.50);
+        \node[font=\scriptsize] at (\xx + 0.48, 0.25) {$\lbl$};
+    }
+    \node[font=\scriptsize, color=slate, anchor=west] at (18.15, 0.25) {($+E$: Engram; $+\text{Br}$: Bridge)};
+\end{scope}
+
+\end{tikzpicture}
+\end{document}

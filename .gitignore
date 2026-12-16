@@ -1,0 +1,35 @@
+# Python / Virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Large training data, checkpoints, and local run outputs
+data/
+runs/
+colab_bundle/
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.npz
+*.onnx
+
+# LaTeX build intermediates (keep .tex, .pdf, and vector figures)
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.synctex.gz
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
