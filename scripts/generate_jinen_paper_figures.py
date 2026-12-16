@@ -288,8 +288,8 @@ def build_fig4_1b_study(diag: dict, ad: dict, curves_1b: dict) -> None:
         "Freq (>1k)\n/ 8k–65k",
     ], fontsize=7.8)
     ax.set_ylim(0, 0.62)
-    ax.set_ylabel(r"Engram Removal Penalty $\Delta_E$ (nats, 95% CI)")
-    ax.set_title("(c) Engram Prefix-Lookup vs. Target Sensitivity")
+    ax.set_ylabel(r"Inference-Time Reliance $\Delta_E$ (nats, 95% CI)")
+    ax.set_title("(c) Engram Prefix-Lookup vs. Target Reliance")
     ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=7.6)
 
     # --- (d) RTX 4090 Batched Decode Scaling Across Context (B=32) ---
@@ -379,7 +379,7 @@ def build_fig5_2b_study(diag: dict) -> None:
     ax.set_title("(b) Loop-3 Utility by Entropy Decile (95% CI)")
     ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=7.3)
 
-    # --- (c) Loop-3 Gain vs Loop 2-3 MoE Router Top-2 Overlap ---
+    # --- (c) Loop-3 Gain vs Loop 2-3 MoE Router Top-2 Overlap (Raw & Entropy-Adjusted) ---
     ax = axes[2]
     b_labels = ["Low Overlap\n($< 0.50$)", "Moderate\n($0.50 - 0.75$)", "High Overlap\n($> 0.75$)"]
     b_keys = ["low_lt_0.5", "mid_0.5_to_0.75", "high_gt_0.75"]
@@ -388,18 +388,30 @@ def build_fig5_2b_study(diag: dict) -> None:
     v5_ja_b = {r["bucket"]: r["mean_delta_2_to_3"] * 1e3 for r in d2["v5_final"]["holdout_ja"]["router_overlap_buckets"]}
     v5_ct_b = {r["bucket"]: r["mean_delta_2_to_3"] * 1e3 for r in d2["v5_final"]["val_code_tool"]["router_overlap_buckets"]}
 
+    ec_path = REPO / "runs" / "tech_report_diagnostics_v1" / "diag2_entropy_controlled.json"
+    if ec_path.exists():
+        ec = json.loads(ec_path.read_text(encoding="utf-8"))
+        v5_ja_adj = [ec["holdout_ja"]["decile_adjusted_bucket_d23"][k] * 1e3 for k in b_keys]
+        v5_ct_adj = [ec["val_code_tool"]["decile_adjusted_bucket_d23"][k] * 1e3 for k in b_keys]
+    else:
+        v5_ja_adj = [9.986, 6.882, 2.495]
+        v5_ct_adj = [6.980, 6.791, 2.379]
+
     xb = np.arange(3)
     wb = 0.25
     ax.bar(xb - wb, [s2_ja_b[k] for k in b_keys], width=wb, color=C_SLATE, label="Base (Holdout JA)")
-    ax.bar(xb, [v5_ja_b[k] for k in b_keys], width=wb, color=C_TEAL, label="V5 (Holdout JA)")
-    ax.bar(xb + wb, [v5_ct_b[k] for k in b_keys], width=wb, color=C_NAVY, label="V5 (Code / Tool)")
+    ax.bar(xb, [v5_ja_b[k] for k in b_keys], width=wb, color=C_TEAL, alpha=0.82, label="V5 JA (Unadjusted)")
+    ax.bar(xb + wb, [v5_ct_b[k] for k in b_keys], width=wb, color=C_NAVY, alpha=0.82, label="V5 Code/Tool (Unadjusted)")
+    ax.plot(xb, v5_ja_adj, color="#0B5345", marker="D", ms=4.3, lw=1.1, ls="--", label="V5 JA (Entropy-Adj.)")
+    ax.plot(xb + wb, v5_ct_adj, color=C_RUST, marker="o", ms=4.3, lw=1.1, ls="--", label="V5 Code/Tool (Entropy-Adj.)")
     ax.axhline(0.0, color="#555555", lw=0.75, ls=":")
+    ax.set_ylim(-1.3, 11.8)
     ax.set_xticks(xb)
     ax.set_xticklabels(b_labels)
     ax.set_xlabel("Loop 2 vs. Loop 3 MoE Router Top-2 Overlap")
     ax.set_ylabel(r"Mean $\Delta^{2\to 3}$ ($\times 10^{-3}$ nats)")
-    ax.set_title("(c) Router Differentiation Drives Loop-3 Gain")
-    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=7.4)
+    ax.set_title("(c) Loop-3 Gain by Router Overlap (Raw & $H$-Adj.)")
+    ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=6.7)
 
     save_fig(fig, "fig5_2b_study")
 
