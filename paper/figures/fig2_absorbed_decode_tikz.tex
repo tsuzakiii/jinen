@@ -46,12 +46,12 @@
 \draw[rounded corners=3pt, draw=navy, line width=0.65pt, fill=navylight!35] (0, -0.85) rectangle (10.6, 2.22);
 
 \node[nbox, minimum width=2.0cm] (qt) at (1.25, 1.50) {Current Query\\$q_{T,h}^{\mathrm{nope}} \in \mathbb{R}^{64}$};
-\node[nbox, minimum width=3.1cm] (absorb) at (4.45, 1.50) {$O(1)$ Matrix Absorption\\$\hat{q}_T^{\mathrm{base}} = (U^K_{\mathrm{base},\ell,h})^\top q_{T,h}^{\mathrm{nope}}$\\$\hat{q}_T^{\mathrm{stage}} = (U^K_{\mathrm{stage},\ell,h})^\top q_{T,h}^{\mathrm{nope}}$};
+\node[nbox, minimum width=3.1cm] (absorb) at (4.45, 1.50) {$O(1)$ Matrix Absorption\\$\hat{q}_T^{\mathrm{base}} = (U^K_{\mathrm{base},\ell,g})^\top q_{T,h}^{\mathrm{nope}}$\\$\hat{q}_T^{\mathrm{stage}} = (U^K_{\mathrm{stage},\ell,g})^\top q_{T,h}^{\mathrm{nope}}$};
 
 \node[cbox, minimum width=2.4cm] (c1) at (1.45, -0.10) {Shared Anchor $c_{1:T}^{\mathrm{base}}$\\{\tiny $640\text{ B/tok}$ (1$\times$ total)}};
-\node[cbox, minimum width=2.8cm] (c2) at (4.60, -0.10) {Pass Latent $(s_{1:T}^{(\ell,r)}, k_{1:T}^{\mathrm{pe}})$\\{\tiny $+368\text{ B/tok/pass}$ (+FoX)}};
+\node[cbox, minimum width=2.8cm] (c2) at (4.60, -0.10) {Pass Latent $(s_{1:T}^{(\ell,r)}, k_{1:T}^{\mathrm{pe},(r)})$\\{\tiny $368\text{ B/tok/blk}$ ($+1{,}472/\text{pass}$)}};
 
-\node[box, draw=navy, minimum width=3.45cm] (score) at (8.55, 1.38) {Direct Latent Scoring\\$\langle\hat{q}_T^{\mathrm{base}}, c_j^{\mathrm{base}}\rangle + \langle\hat{q}_T^{\mathrm{stage}}, s_j^{(\ell,r)}\rangle$\\$+ \langle q_T^{\mathrm{pe}}, k_j^{\mathrm{pe}}\rangle + f_T - f_j$};
+\node[box, draw=navy, minimum width=3.45cm] (score) at (8.55, 1.38) {Direct Latent Scoring\\$\langle\hat{q}_T^{\mathrm{base}}, c_j^{\mathrm{base}}\rangle + \langle\hat{q}_T^{\mathrm{stage}}, s_j^{(\ell,r)}\rangle$\\$+ \langle q_T^{\mathrm{pe}}, k_j^{\mathrm{pe},(r)}\rangle + f_T - f_j$};
 \node[box, draw=teal, minimum width=3.45cm] (vrec) at (8.55, -0.10) {Single Step Up-Projection\\$o_{T,h} = U^V_{\mathrm{base}}\bar{c}_h + U^V_{\mathrm{stage}}\bar{s}_h$};
 
 \draw[wire] (qt) -- (absorb);

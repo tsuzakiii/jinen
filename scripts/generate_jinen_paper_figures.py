@@ -253,11 +253,17 @@ def build_fig4_1b_study(diag: dict, ad: dict, curves_1b: dict) -> None:
     ax.set_title("(b) Validation Loss vs. Training Wall-Clock")
     ax.legend(loc="upper right", frameon=True, facecolor="white", edgecolor="#D0D3D4")
 
-    # --- (c) Diagnostic 1: CausalEngram Prefix & Target Frequency Sensitivity (with 95% CIs) ---
+    # --- (c) Diagnostic 1: CausalEngram Prefix & Target Frequency Sensitivity (Full 1.00B Corpus, 95% CIs) ---
     ax = axes[1, 0]
-    d1 = diag["diagnostic_1"]["engram_frequency_decomposition_ja"]["R2"]
-    lk_map = {r["tier"]: r for r in d1["by_engram_lookup_bigram_t_minus_2_to_t_minus_1"]["tiers"]}
-    tg_map = {r["tier"]: r for r in d1["by_unigram_rank_target"]["tiers"]}
+    full1b_path = REPO / "runs" / "tech_report_diagnostics_v1" / "full1b_and_32k_filled_audit.json"
+    if full1b_path.exists():
+        f1b = json.loads(full1b_path.read_text(encoding="utf-8"))
+        lk_map = f1b["full_1b_lookup_2gram_tiers"]
+        tg_map = f1b["full_1b_target_unigram_tiers"]
+    else:
+        d1 = diag["diagnostic_1"]["engram_frequency_decomposition_ja"]["R2"]
+        lk_map = {r["tier"]: r for r in d1["by_engram_lookup_bigram_t_minus_2_to_t_minus_1"]["tiers"]}
+        tg_map = {r["tier"]: r for r in d1["by_unigram_rank_target"]["tiers"]}
 
     lk_keys = ["unseen_0", "rare_1_10", "medium_11_1000", "frequent_gt_1000"]
     tg_keys = ["1-100", "101-1000", "1001-8000", "8001-65536"]
@@ -287,9 +293,10 @@ def build_fig4_1b_study(diag: dict, ad: dict, curves_1b: dict) -> None:
         "Med (11–1k)\n/ 1k–8k",
         "Freq (>1k)\n/ 8k–65k",
     ], fontsize=7.8)
+    ax.ylim_top = max(max(lk_mean), max(tg_mean)) + 0.14
     ax.set_ylim(0, 0.62)
     ax.set_ylabel(r"Inference-Time Reliance $\Delta_E$ (nats, 95% CI)")
-    ax.set_title("(c) Engram Prefix-Lookup vs. Target Reliance")
+    ax.set_title("(c) Engram Reliance (Full 1.00B Corpus Freq.)")
     ax.legend(loc="upper left", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=7.6)
 
     # --- (d) RTX 4090 Batched Decode Scaling Across Context (B=32) ---
@@ -328,29 +335,31 @@ def build_fig5_2b_study(diag: dict) -> None:
     x = np.arange(3)
     w = 0.34
     cache_mib = [112.0, 158.0, 204.0]
-    lat_gpu = [1.742, 2.750, 3.777]
-    lat_cpu = [2.554, 3.561, 4.660]
+    lat_gpu_512 = [1.742, 2.750, 3.777]
+    lat_gpu_32k = [2.137, 3.393, 4.662]
+    lat_cpu_32k = [2.449, 3.784, 5.057]
 
     ax.bar(x - w / 2, cache_mib, width=w, color=C_NAVY, label="32k KV+FoX Cache (MiB)")
-    ax.axhline(384.0, color=C_SLATE, lw=0.9, ls="--", label="Matched 12L GQA Cache (384 MiB)")
+    ax.axhline(384.0, color=C_SLATE, lw=0.9, ls="--", label="Matched 12L GQA (384 MiB)")
     ax.set_xticks(x)
     ax.set_xticklabels(["$R=1$\n(8L Exec)", "$R=2$\n(12L Exec)", "$R=3$\n(16L Exec)"])
     ax.set_ylabel("32k Working-State Cache (MiB)")
-    ax.set_ylim(0, 440)
+    ax.set_ylim(0, 460)
 
     ax_r = ax.twinx()
     ax_r.spines["top"].set_visible(False)
     ax_r.spines["right"].set_linewidth(0.75)
     ax_r.grid(False)
-    ax_r.plot(x + w / 2, lat_gpu, color=C_TEAL, marker="o", ms=4.5, lw=1.4, label="Latency: GPU Engram (4.12 GiB)")
-    ax_r.plot(x + w / 2, lat_cpu, color=C_RUST, marker="s", ms=4.2, lw=1.4, ls="-.", label="Latency: CPU Offload (2.81 GiB)")
+    ax_r.plot(x + w / 2, lat_gpu_512, color=C_TEAL, marker="o", ms=4.0, lw=1.2, ls=":", label="GPU Latency @ 512 ctx")
+    ax_r.plot(x + w / 2, lat_gpu_32k, color=C_TEAL, marker="o", ms=4.5, lw=1.45, ls="-", label="GPU Latency @ 32k filled")
+    ax_r.plot(x + w / 2, lat_cpu_32k, color=C_RUST, marker="s", ms=4.2, lw=1.4, ls="-.", label="CPU Offload @ 32k filled")
     ax_r.set_ylabel("RTX 4090 Decode Latency (ms / tok)")
-    ax_r.set_ylim(0, 5.6)
-    ax.set_title("(a) 32k Cache & RTX 4090 Latency")
+    ax_r.set_ylim(0, 6.2)
+    ax.set_title("(a) 32k Cache & Filled-32k Decode Latency")
 
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax_r.get_legend_handles_labels()
-    ax.legend(h1 + h2, l1 + l2, loc="upper left", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=7.1)
+    ax.legend(h1 + h2, l1 + l2, loc="upper left", frameon=True, facecolor="white", edgecolor="#D0D3D4", fontsize=6.6)
 
     # --- (b) Diagnostic 2: Entropy-Decile Δ^{2->3} with 95% Bootstrap CIs ---
     ax = axes[1]
